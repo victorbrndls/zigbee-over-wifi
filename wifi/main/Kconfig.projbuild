@@ -61,4 +61,11 @@ menu "ZREL Zigbee RCP Host"
         help
             Maximum number of end-device/child entries accepted by this router.
 
+    config ZREL_RADIO_HOOK_TRACE
+        bool "Log raw 802.15.4 TX/RX frames in Spinel radio hook"
+        default y
+        help
+            Logs parsed 802.15.4 MAC headers, TX completion/ACK status, and
+            RX frame metadata from the esp_radio_spinel pass-through hook.
+
 endmenu

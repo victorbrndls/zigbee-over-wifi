@@ -13,6 +13,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "ha/esp_zigbee_ha_standard.h"
+#include "radio_hook.h"
 #include "sdkconfig.h"
 #include "zcl/esp_zigbee_zcl_basic.h"
 
@@ -23,6 +24,44 @@
 #define ZIGBEE_STEER_RETRY_DELAY_MS   3000
 
 static const char *TAG = "zrel_zb_router";
+
+static const char *bdb_status_to_str(esp_zb_bdb_commissioning_status_t status)
+{
+    switch (status) {
+    case ESP_ZB_BDB_STATUS_SUCCESS:
+        return "SUCCESS";
+    case ESP_ZB_BDB_STATUS_IN_PROGRESS:
+        return "IN_PROGRESS";
+    case ESP_ZB_BDB_STATUS_NOT_AA_CAPABLE:
+        return "NOT_AA_CAPABLE";
+    case ESP_ZB_BDB_STATUS_NO_NETWORK:
+        return "NO_NETWORK";
+    case ESP_ZB_BDB_STATUS_TARGET_FAILURE:
+        return "TARGET_FAILURE";
+    case ESP_ZB_BDB_STATUS_FORMATION_FAILURE:
+        return "FORMATION_FAILURE";
+    case ESP_ZB_BDB_STATUS_NO_IDENTIFY_QUERY_RESPONSE:
+        return "NO_IDENTIFY_QUERY_RESPONSE";
+    case ESP_ZB_BDB_STATUS_BINDING_TABLE_FULL:
+        return "BINDING_TABLE_FULL";
+    case ESP_ZB_BDB_STATUS_NO_SCAN_RESPONSE:
+        return "NO_SCAN_RESPONSE";
+    case ESP_ZB_BDB_STATUS_NOT_PERMITTED:
+        return "NOT_PERMITTED";
+    case ESP_ZB_BDB_STATUS_TCLK_EX_FAILURE:
+        return "TCLK_EX_FAILURE";
+    case ESP_ZB_BDB_STATUS_NOT_ON_A_NETWORK:
+        return "NOT_ON_A_NETWORK";
+    case ESP_ZB_BDB_STATUS_ON_A_NETWORK:
+        return "ON_A_NETWORK";
+    case ESP_ZB_BDB_STATUS_CANCELLED:
+        return "CANCELLED";
+    case ESP_ZB_BDB_STATUS_DEV_ANNCE_SEND_FAILURE:
+        return "DEV_ANNCE_SEND_FAILURE";
+    default:
+        return "UNKNOWN";
+    }
+}
 
 static void bdb_start_commissioning_cb(uint8_t mode_mask)
 {
@@ -123,8 +162,13 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal_struct)
         if (err_status == ESP_OK) {
             log_network_info("Joined Zigbee network");
         } else {
-            ESP_LOGW(TAG, "Network steering failed (%s); retrying in %d ms (open Permit Join on Z2M)",
-                     esp_err_to_name(err_status), ZIGBEE_STEER_RETRY_DELAY_MS);
+            esp_zb_bdb_commissioning_status_t bdb_status = esp_zb_get_bdb_commissioning_status();
+            ESP_LOGW(TAG,
+                     "Network steering failed (%s, BDB: %s [0x%02x]); retrying in %d ms (open Permit Join on Z2M)",
+                     esp_err_to_name(err_status),
+                     bdb_status_to_str(bdb_status),
+                     (unsigned int)bdb_status,
+                     ZIGBEE_STEER_RETRY_DELAY_MS);
             esp_zb_scheduler_alarm(
                 bdb_start_commissioning_cb, ESP_ZB_BDB_MODE_NETWORK_STEERING, ZIGBEE_STEER_RETRY_DELAY_MS);
         }
@@ -154,8 +198,42 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal_struct)
     case ESP_ZB_ZDO_SIGNAL_LEAVE: {
         const esp_zb_zdo_signal_leave_params_t *leave =
             (const esp_zb_zdo_signal_leave_params_t *)esp_zb_app_signal_get_params(p_sg_p);
-        ESP_LOGW(TAG, "Left Zigbee network (type: %u, status: %s)",
-                 leave ? leave->leave_type : 0, esp_err_to_name(err_status));
+        ESP_LOGW(TAG,
+                 "Left Zigbee network (type: %u, status: %s, PAN: 0x%04x, ch: %u, short: 0x%04x)",
+                 leave ? leave->leave_type : 0,
+                 esp_err_to_name(err_status),
+                 esp_zb_get_pan_id(),
+                 esp_zb_get_current_channel(),
+                 esp_zb_get_short_address());
+        break;
+    }
+
+    case ESP_ZB_ZDO_DEVICE_UNAVAILABLE: {
+        const esp_zb_zdo_device_unavailable_params_t *unavail =
+            (const esp_zb_zdo_device_unavailable_params_t *)esp_zb_app_signal_get_params(p_sg_p);
+        if (unavail) {
+            ESP_LOGW(TAG,
+                     "ZDO Device Unavailable (short: 0x%04x, IEEE: %02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x, status: %s)",
+                     unavail->short_addr,
+                     unavail->long_addr[7], unavail->long_addr[6], unavail->long_addr[5], unavail->long_addr[4],
+                     unavail->long_addr[3], unavail->long_addr[2], unavail->long_addr[1], unavail->long_addr[0],
+                     esp_err_to_name(err_status));
+        } else {
+            ESP_LOGW(TAG, "ZDO Device Unavailable (no params, status: %s)", esp_err_to_name(err_status));
+        }
+        break;
+    }
+
+    case ESP_ZB_NLME_STATUS_INDICATION: {
+        const esp_zb_zdo_signal_nwk_status_indication_params_t *nwk =
+            (const esp_zb_zdo_signal_nwk_status_indication_params_t *)esp_zb_app_signal_get_params(p_sg_p);
+        if (nwk) {
+            ESP_LOGW(TAG,
+                     "NLME status indication (nwk_status: 0x%02x, nwk_addr: 0x%04x, unknown_cmd: 0x%02x, status: %s)",
+                     nwk->status, nwk->network_addr, nwk->unknown_command_id, esp_err_to_name(err_status));
+        } else {
+            ESP_LOGW(TAG, "NLME status indication (no params, status: %s)", esp_err_to_name(err_status));
+        }
         break;
     }
 
@@ -198,6 +276,8 @@ static void zigbee_router_task(void *arg)
 
 esp_err_t zigbee_router_start(void)
 {
+    radio_hook_init();
+
     esp_vfs_eventfd_config_t eventfd_config = {
         .max_fds = 4,
     };

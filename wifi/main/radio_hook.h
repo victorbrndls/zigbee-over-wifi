@@ -1,0 +1,37 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct {
+    uint16_t pan_id;
+    uint16_t short_addr;
+    uint8_t ext_addr[8];
+    uint8_t channel;
+    bool pan_id_set;
+    bool short_addr_set;
+    bool ext_addr_set;
+    uint32_t tx_count;
+    uint32_t tx_done_count;
+    uint32_t tx_fail_count;
+    uint32_t rx_count;
+} radio_hook_local_state_t;
+
+/**
+ * @brief Initialize the Spinel radio hook state and ensure the wrapper unit is linked.
+ */
+void radio_hook_init(void);
+
+/**
+ * @brief Return a snapshot of the local 802.15.4 identity and frame counters
+ *        observed by the Spinel radio hook.
+ */
+void radio_hook_get_state(radio_hook_local_state_t *out_state);
+
+#ifdef __cplusplus
+}
+#endif

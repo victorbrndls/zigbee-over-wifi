@@ -1,0 +1,548 @@
+#include "radio_hook.h"
+
+#include <inttypes.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "esp_err.h"
+#include "esp_ieee802154_types.h"
+#include "esp_log.h"
+#include "esp_radio_spinel.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/portmacro.h"
+#include "sdkconfig.h"
+
+static const char *TAG = "zrel_radio_hook";
+
+/* Real symbols provided by ESP-IDF's openthread component via -Wl,--wrap */
+void __real_esp_radio_spinel_set_callbacks(const esp_radio_spinel_callbacks_t aCallbacks,
+                                           esp_radio_spinel_idx_t idx);
+esp_err_t __real_esp_radio_spinel_set_panid(uint16_t panid, esp_radio_spinel_idx_t idx);
+esp_err_t __real_esp_radio_spinel_set_short_address(uint16_t short_address, esp_radio_spinel_idx_t idx);
+esp_err_t __real_esp_radio_spinel_set_extended_address(uint8_t *ext_address, esp_radio_spinel_idx_t idx);
+esp_err_t __real_esp_radio_spinel_receive(uint8_t channel, esp_radio_spinel_idx_t idx);
+esp_err_t __real_esp_radio_spinel_transmit(uint8_t *frame, uint8_t channel, bool cca,
+                                           esp_radio_spinel_idx_t idx);
+void __real_esp_radio_spinel_radio_update(esp_radio_spinel_mainloop_context_t *mainloop_context,
+                                          esp_radio_spinel_idx_t idx);
+void __real_esp_radio_spinel_radio_process(esp_radio_spinel_mainloop_context_t *mainloop_context,
+                                           esp_radio_spinel_idx_t idx);
+
+static esp_radio_spinel_callbacks_t s_real_callbacks[ESP_RADIO_SPINEL_MAX];
+static portMUX_TYPE s_state_lock = portMUX_INITIALIZER_UNLOCKED;
+static radio_hook_local_state_t s_state;
+static bool s_tx_in_flight;
+static uint8_t s_tx_channel;
+static bool s_deferred_rx;
+static uint8_t s_deferred_rx_channel;
+
+typedef struct {
+    bool valid;
+    uint8_t frame_type;
+    bool sec_enabled;
+    bool frame_pending;
+    bool ack_req;
+    bool pan_comp;
+    uint8_t seq;
+    uint8_t dst_mode;
+    uint16_t dst_pan;
+    uint16_t dst_short;
+    uint8_t dst_ext[8];
+    uint8_t src_mode;
+    uint16_t src_pan;
+    uint16_t src_short;
+    uint8_t src_ext[8];
+    bool has_mac_cmd;
+    uint8_t mac_cmd;
+} mac_hdr_info_t;
+
+static inline uint16_t read_le16(const uint8_t *p)
+{
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static bool parse_mac_header(const uint8_t *frame, mac_hdr_info_t *info)
+{
+    memset(info, 0, sizeof(*info));
+    if (!frame) {
+        return false;
+    }
+
+    uint8_t psdu_len = frame[0];
+    const uint8_t *psdu = frame + 1;
+    if (psdu_len < 3) {
+        return false;
+    }
+
+    uint16_t fcf = read_le16(psdu);
+    info->frame_type = (uint8_t)(fcf & 0x07U);
+    info->sec_enabled = ((fcf >> 3) & 0x01U) != 0;
+    info->frame_pending = ((fcf >> 4) & 0x01U) != 0;
+    info->ack_req = ((fcf >> 5) & 0x01U) != 0;
+    info->pan_comp = ((fcf >> 6) & 0x01U) != 0;
+    info->dst_mode = (uint8_t)((fcf >> 10) & 0x03U);
+    info->src_mode = (uint8_t)((fcf >> 14) & 0x03U);
+    info->seq = psdu[2];
+
+    uint8_t pos = 3;
+    if (info->dst_mode != 0) {
+        if (pos + 2 > psdu_len) {
+            return false;
+        }
+        info->dst_pan = read_le16(&psdu[pos]);
+        pos += 2;
+
+        if (info->dst_mode == 2) {
+            if (pos + 2 > psdu_len) {
+                return false;
+            }
+            info->dst_short = read_le16(&psdu[pos]);
+            pos += 2;
+        } else if (info->dst_mode == 3) {
+            if (pos + 8 > psdu_len) {
+                return false;
+            }
+            memcpy(info->dst_ext, &psdu[pos], 8);
+            pos += 8;
+        } else {
+            return false;
+        }
+    }
+
+    if (info->src_mode != 0) {
+        if (!(info->pan_comp && info->dst_mode != 0)) {
+            if (pos + 2 > psdu_len) {
+                return false;
+            }
+            info->src_pan = read_le16(&psdu[pos]);
+            pos += 2;
+        } else {
+            info->src_pan = info->dst_pan;
+        }
+
+        if (info->src_mode == 2) {
+            if (pos + 2 > psdu_len) {
+                return false;
+            }
+            info->src_short = read_le16(&psdu[pos]);
+            pos += 2;
+        } else if (info->src_mode == 3) {
+            if (pos + 8 > psdu_len) {
+                return false;
+            }
+            memcpy(info->src_ext, &psdu[pos], 8);
+            pos += 8;
+        } else {
+            return false;
+        }
+    }
+
+    if (info->frame_type == 3 && !info->sec_enabled && pos < psdu_len) {
+        info->has_mac_cmd = true;
+        info->mac_cmd = psdu[pos];
+    }
+
+    info->valid = true;
+    return true;
+}
+
+static const char *mac_type_str(uint8_t type)
+{
+    switch (type) {
+    case 0:
+        return "BEACON";
+    case 1:
+        return "DATA";
+    case 2:
+        return "ACK";
+    case 3:
+        return "CMD";
+    default:
+        return "OTHER";
+    }
+}
+
+static const char *mac_cmd_str(uint8_t cmd)
+{
+    switch (cmd) {
+    case 0x01:
+        return "AssocReq";
+    case 0x02:
+        return "AssocResp";
+    case 0x03:
+        return "Disassoc";
+    case 0x04:
+        return "DataReq";
+    case 0x05:
+        return "PanConflict";
+    case 0x06:
+        return "OrphanNotif";
+    case 0x07:
+        return "BeaconReq";
+    case 0x08:
+        return "CoordRealign";
+    default:
+        return "MacCmd";
+    }
+}
+
+static const char *tx_err_str(esp_ieee802154_tx_error_t err)
+{
+    switch (err) {
+    case ESP_IEEE802154_TX_ERR_NONE:
+        return "NONE";
+    case ESP_IEEE802154_TX_ERR_CCA_BUSY:
+        return "CCA_BUSY";
+    case ESP_IEEE802154_TX_ERR_ABORT:
+        return "ABORT";
+    case ESP_IEEE802154_TX_ERR_NO_ACK:
+        return "NO_ACK";
+    case ESP_IEEE802154_TX_ERR_INVALID_ACK:
+        return "INVALID_ACK";
+    case ESP_IEEE802154_TX_ERR_COEXIST:
+        return "COEXIST";
+    case ESP_IEEE802154_TX_ERR_SECURITY:
+        return "SECURITY";
+    default:
+        return "UNKNOWN";
+    }
+}
+
+static void format_addr(uint8_t mode, uint16_t pan, uint16_t short_addr, const uint8_t *ext,
+                        bool include_pan, char *buf, size_t buf_len)
+{
+    if (mode == 0) {
+        snprintf(buf, buf_len, "-");
+    } else if (mode == 2) {
+        if (include_pan) {
+            snprintf(buf, buf_len, "0x%04x:0x%04x", pan, short_addr);
+        } else {
+            snprintf(buf, buf_len, "0x%04x", short_addr);
+        }
+    } else if (mode == 3) {
+        if (include_pan) {
+            snprintf(buf, buf_len, "0x%04x:%02x%02x%02x%02x%02x%02x%02x%02x",
+                     pan,
+                     ext[7], ext[6], ext[5], ext[4], ext[3], ext[2], ext[1], ext[0]);
+        } else {
+            snprintf(buf, buf_len, "%02x%02x%02x%02x%02x%02x%02x%02x",
+                     ext[7], ext[6], ext[5], ext[4], ext[3], ext[2], ext[1], ext[0]);
+        }
+    } else {
+        snprintf(buf, buf_len, "?");
+    }
+}
+
+static void format_mac_summary(const uint8_t *frame, char *out, size_t out_len)
+{
+    mac_hdr_info_t hdr;
+    if (!parse_mac_header(frame, &hdr)) {
+        snprintf(out, out_len, "(unparsed)");
+        return;
+    }
+
+    char dst[32];
+    char src[32];
+    format_addr(hdr.dst_mode, hdr.dst_pan, hdr.dst_short, hdr.dst_ext, true, dst, sizeof(dst));
+    format_addr(hdr.src_mode, hdr.src_pan, hdr.src_short, hdr.src_ext, !hdr.pan_comp, src, sizeof(src));
+
+    if (hdr.has_mac_cmd) {
+        snprintf(out, out_len, "type=%s(%s:0x%02x) seq=%u ack=%u dst=%s src=%s",
+                 mac_type_str(hdr.frame_type), mac_cmd_str(hdr.mac_cmd), hdr.mac_cmd,
+                 hdr.seq, hdr.ack_req ? 1U : 0U, dst, src);
+    } else {
+        snprintf(out, out_len, "type=%s seq=%u ack=%u dst=%s src=%s",
+                 mac_type_str(hdr.frame_type), hdr.seq, hdr.ack_req ? 1U : 0U, dst, src);
+    }
+}
+
+static void hook_receive_done(const uint8_t *frame, esp_ieee802154_frame_info_t *frame_info)
+{
+    portENTER_CRITICAL(&s_state_lock);
+    s_state.rx_count++;
+    uint8_t cached_ch = s_state.channel;
+    portEXIT_CRITICAL(&s_state_lock);
+
+#if CONFIG_ZREL_RADIO_HOOK_TRACE
+    char summary[96];
+    uint8_t len = frame ? frame[0] : 0;
+    int rssi = frame_info ? frame_info->rssi : 0;
+    unsigned int lqi = frame_info ? frame_info->lqi : 0;
+    unsigned int ch = cached_ch;
+    unsigned int fp = (frame_info && frame_info->pending) ? 1U : 0U;
+
+    format_mac_summary(frame, summary, sizeof(summary));
+    ESP_LOGI(TAG, "RX len=%u rssi=%d lqi=%u ch=%u fp=%u %s",
+             len, rssi, lqi, ch, fp, summary);
+#else
+    (void)cached_ch;
+#endif
+
+    if (s_real_callbacks[ESP_RADIO_SPINEL_ZIGBEE].receive_done) {
+        s_real_callbacks[ESP_RADIO_SPINEL_ZIGBEE].receive_done(frame, frame_info);
+    }
+}
+
+static void flush_deferred_rx(void)
+{
+    bool deferred = false;
+    uint8_t deferred_ch = 0;
+    uint8_t tx_ch = 0;
+
+    portENTER_CRITICAL(&s_state_lock);
+    s_tx_in_flight = false;
+    deferred = s_deferred_rx;
+    s_deferred_rx = false;
+    deferred_ch = s_deferred_rx_channel;
+    tx_ch = s_tx_channel;
+    portEXIT_CRITICAL(&s_state_lock);
+
+    if (!deferred) {
+        return;
+    }
+
+    if (deferred_ch != tx_ch) {
+        esp_err_t err = __real_esp_radio_spinel_receive(deferred_ch, ESP_RADIO_SPINEL_ZIGBEE);
+        if (err == ESP_OK) {
+            portENTER_CRITICAL(&s_state_lock);
+            s_state.channel = deferred_ch;
+            portEXIT_CRITICAL(&s_state_lock);
+        }
+        ESP_LOGI(TAG, "RX_LISTEN(deferred) ch=%u -> %s", deferred_ch, esp_err_to_name(err));
+    } else {
+        portENTER_CRITICAL(&s_state_lock);
+        s_state.channel = deferred_ch;
+        portEXIT_CRITICAL(&s_state_lock);
+    }
+}
+
+static void hook_transmit_done(const uint8_t *frame, const uint8_t *ack,
+                               esp_ieee802154_frame_info_t *ack_frame_info)
+{
+    portENTER_CRITICAL(&s_state_lock);
+    s_state.tx_done_count++;
+    portEXIT_CRITICAL(&s_state_lock);
+
+#if CONFIG_ZREL_RADIO_HOOK_TRACE
+    uint8_t len = frame ? frame[0] : 0;
+    uint8_t seq = (frame && len >= 3) ? frame[3] : 0;
+    if (ack && ack[0] >= 3) {
+        uint8_t ack_len = ack[0];
+        uint8_t ack_fp = (ack[1] >> 4) & 0x01U;
+        uint8_t ack_seq = ack[3];
+        ESP_LOGI(TAG, "TX_DONE len=%u seq=%u ack_len=%u ack_seq=%u fp=%u",
+                 len, seq, ack_len, ack_seq, ack_fp);
+    } else {
+        ESP_LOGI(TAG, "TX_DONE len=%u seq=%u ack=none", len, seq);
+    }
+#endif
+
+    flush_deferred_rx();
+
+    if (s_real_callbacks[ESP_RADIO_SPINEL_ZIGBEE].transmit_done) {
+        s_real_callbacks[ESP_RADIO_SPINEL_ZIGBEE].transmit_done(frame, ack, ack_frame_info);
+    }
+}
+
+static void hook_transmit_failed(esp_ieee802154_tx_error_t error)
+{
+    portENTER_CRITICAL(&s_state_lock);
+    s_state.tx_fail_count++;
+    portEXIT_CRITICAL(&s_state_lock);
+
+#if CONFIG_ZREL_RADIO_HOOK_TRACE
+    ESP_LOGW(TAG, "TX_FAIL err=%s (%d)", tx_err_str(error), (int)error);
+#endif
+
+    flush_deferred_rx();
+
+    if (s_real_callbacks[ESP_RADIO_SPINEL_ZIGBEE].transmit_failed) {
+        s_real_callbacks[ESP_RADIO_SPINEL_ZIGBEE].transmit_failed(error);
+    }
+}
+
+static void hook_transmit_started(const uint8_t *frame)
+{
+    if (s_real_callbacks[ESP_RADIO_SPINEL_ZIGBEE].transmit_started) {
+        s_real_callbacks[ESP_RADIO_SPINEL_ZIGBEE].transmit_started(frame);
+    }
+}
+
+void radio_hook_init(void)
+{
+    portENTER_CRITICAL(&s_state_lock);
+    memset(&s_state, 0, sizeof(s_state));
+    s_tx_in_flight = false;
+    s_tx_channel = 0;
+    s_deferred_rx = false;
+    s_deferred_rx_channel = 0;
+    portEXIT_CRITICAL(&s_state_lock);
+    ESP_LOGI(TAG, "Spinel radio hook ready");
+}
+
+void radio_hook_get_state(radio_hook_local_state_t *out_state)
+{
+    if (!out_state) {
+        return;
+    }
+    portENTER_CRITICAL(&s_state_lock);
+    *out_state = s_state;
+    portEXIT_CRITICAL(&s_state_lock);
+}
+
+void __wrap_esp_radio_spinel_set_callbacks(const esp_radio_spinel_callbacks_t aCallbacks,
+                                           esp_radio_spinel_idx_t idx)
+{
+    if (idx < 0 || idx >= ESP_RADIO_SPINEL_MAX) {
+        __real_esp_radio_spinel_set_callbacks(aCallbacks, idx);
+        return;
+    }
+
+    s_real_callbacks[idx] = aCallbacks;
+    if (idx != ESP_RADIO_SPINEL_ZIGBEE) {
+        __real_esp_radio_spinel_set_callbacks(aCallbacks, idx);
+        return;
+    }
+
+    esp_radio_spinel_callbacks_t wrapped = aCallbacks;
+    if (aCallbacks.receive_done) {
+        wrapped.receive_done = hook_receive_done;
+    }
+    if (aCallbacks.transmit_done) {
+        wrapped.transmit_done = hook_transmit_done;
+    }
+    if (aCallbacks.transmit_failed) {
+        wrapped.transmit_failed = hook_transmit_failed;
+    }
+    if (aCallbacks.transmit_started) {
+        wrapped.transmit_started = hook_transmit_started;
+    }
+
+    ESP_LOGI(TAG, "Spinel radio hook installed (rx=%p tx_done=%p tx_fail=%p tx_start=%p)",
+             aCallbacks.receive_done, aCallbacks.transmit_done,
+             aCallbacks.transmit_failed, aCallbacks.transmit_started);
+    __real_esp_radio_spinel_set_callbacks(wrapped, idx);
+}
+
+esp_err_t __wrap_esp_radio_spinel_set_panid(uint16_t panid, esp_radio_spinel_idx_t idx)
+{
+    esp_err_t err = __real_esp_radio_spinel_set_panid(panid, idx);
+    if (idx == ESP_RADIO_SPINEL_ZIGBEE) {
+        portENTER_CRITICAL(&s_state_lock);
+        s_state.pan_id = panid;
+        s_state.pan_id_set = (err == ESP_OK);
+        portEXIT_CRITICAL(&s_state_lock);
+        ESP_LOGI(TAG, "SET PAN=0x%04x -> %s", panid, esp_err_to_name(err));
+    }
+    return err;
+}
+
+esp_err_t __wrap_esp_radio_spinel_set_short_address(uint16_t short_address, esp_radio_spinel_idx_t idx)
+{
+    esp_err_t err = __real_esp_radio_spinel_set_short_address(short_address, idx);
+    if (idx == ESP_RADIO_SPINEL_ZIGBEE) {
+        portENTER_CRITICAL(&s_state_lock);
+        s_state.short_addr = short_address;
+        s_state.short_addr_set = (err == ESP_OK);
+        portEXIT_CRITICAL(&s_state_lock);
+        ESP_LOGI(TAG, "SET SHORT=0x%04x -> %s", short_address, esp_err_to_name(err));
+    }
+    return err;
+}
+
+esp_err_t __wrap_esp_radio_spinel_set_extended_address(uint8_t *ext_address, esp_radio_spinel_idx_t idx)
+{
+    esp_err_t err = __real_esp_radio_spinel_set_extended_address(ext_address, idx);
+    if (idx == ESP_RADIO_SPINEL_ZIGBEE && ext_address) {
+        portENTER_CRITICAL(&s_state_lock);
+        memcpy(s_state.ext_addr, ext_address, 8);
+        s_state.ext_addr_set = (err == ESP_OK);
+        portEXIT_CRITICAL(&s_state_lock);
+        ESP_LOGI(TAG, "SET EXT=%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x -> %s",
+                 ext_address[7], ext_address[6], ext_address[5], ext_address[4],
+                 ext_address[3], ext_address[2], ext_address[1], ext_address[0],
+                 esp_err_to_name(err));
+    }
+    return err;
+}
+
+esp_err_t __wrap_esp_radio_spinel_receive(uint8_t channel, esp_radio_spinel_idx_t idx)
+{
+    if (idx == ESP_RADIO_SPINEL_ZIGBEE) {
+        bool tx_busy = false;
+        uint8_t tx_ch = 0;
+
+        portENTER_CRITICAL(&s_state_lock);
+        if (s_tx_in_flight) {
+            tx_busy = true;
+            tx_ch = s_tx_channel;
+            s_deferred_rx = true;
+            s_deferred_rx_channel = channel;
+        }
+        portEXIT_CRITICAL(&s_state_lock);
+
+        if (tx_busy) {
+            ESP_LOGW(TAG, "Deferring RX_LISTEN ch=%u while TX in flight (ch=%u)", channel, tx_ch);
+            return ESP_OK;
+        }
+    }
+
+    esp_err_t err = __real_esp_radio_spinel_receive(channel, idx);
+    if (idx == ESP_RADIO_SPINEL_ZIGBEE) {
+        bool changed = false;
+        portENTER_CRITICAL(&s_state_lock);
+        if (s_state.channel != channel) {
+            s_state.channel = channel;
+            changed = true;
+        }
+        portEXIT_CRITICAL(&s_state_lock);
+        if (changed || err != ESP_OK) {
+            ESP_LOGI(TAG, "RX_LISTEN ch=%u -> %s", channel, esp_err_to_name(err));
+        }
+    }
+    return err;
+}
+
+esp_err_t __wrap_esp_radio_spinel_transmit(uint8_t *frame, uint8_t channel, bool cca,
+                                           esp_radio_spinel_idx_t idx)
+{
+    if (idx == ESP_RADIO_SPINEL_ZIGBEE) {
+        portENTER_CRITICAL(&s_state_lock);
+        s_state.tx_count++;
+        s_tx_in_flight = true;
+        s_tx_channel = channel;
+        s_deferred_rx = false;
+        portEXIT_CRITICAL(&s_state_lock);
+
+#if CONFIG_ZREL_RADIO_HOOK_TRACE
+        char summary[96];
+        uint8_t len = frame ? frame[0] : 0;
+        format_mac_summary(frame, summary, sizeof(summary));
+        ESP_LOGI(TAG, "TX ch=%u len=%u cca=%d %s", channel, len, cca ? 1 : 0, summary);
+#endif
+    }
+
+    esp_err_t err = __real_esp_radio_spinel_transmit(frame, channel, cca, idx);
+    if (idx == ESP_RADIO_SPINEL_ZIGBEE && err != ESP_OK) {
+        portENTER_CRITICAL(&s_state_lock);
+        s_tx_in_flight = false;
+        s_deferred_rx = false;
+        portEXIT_CRITICAL(&s_state_lock);
+        ESP_LOGW(TAG, "TX submit failed (ch=%u): %s", channel, esp_err_to_name(err));
+    }
+    return err;
+}
+
+void __wrap_esp_radio_spinel_radio_update(esp_radio_spinel_mainloop_context_t *mainloop_context,
+                                          esp_radio_spinel_idx_t idx)
+{
+    __real_esp_radio_spinel_radio_update(mainloop_context, idx);
+}
+
+void __wrap_esp_radio_spinel_radio_process(esp_radio_spinel_mainloop_context_t *mainloop_context,
+                                           esp_radio_spinel_idx_t idx)
+{
+    __real_esp_radio_spinel_radio_process(mainloop_context, idx);
+}
