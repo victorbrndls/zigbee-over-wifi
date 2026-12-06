@@ -16,3 +16,49 @@ menu "ZREL Wi-Fi Configuration"
             Delay in seconds between Wi-Fi scan/connect retries when disconnected.
 
 endmenu
+
+menu "ZREL Zigbee RCP Host"
+
+    config ZREL_ZB_RCP_UART_PORT
+        int "Spinel UART port"
+        range 1 2
+        default 1
+        help
+            UART peripheral used for the Spinel link to the ESP32-C6.
+            Keep UART1 so UART0/USB remains available for flashing and logs.
+
+    config ZREL_ZB_RCP_UART_RX_PIN
+        int "Spinel UART RX GPIO"
+        range 0 48
+        default 18
+        help
+            ESP32-S3 GPIO connected to the ESP32-C6 TX pin (default S3 UART1 RX = GPIO18).
+
+    config ZREL_ZB_RCP_UART_TX_PIN
+        int "Spinel UART TX GPIO"
+        range 0 48
+        default 17
+        help
+            ESP32-S3 GPIO connected to the ESP32-C6 RX pin (default S3 UART1 TX = GPIO17).
+
+    config ZREL_ZB_RCP_UART_BAUD_RATE
+        int "Spinel UART baud rate"
+        default 460800
+        help
+            Baud rate for Spinel over UART (must match the ESP32-C6 RCP).
+
+    config ZREL_ZB_CHANNEL_MASK
+        hex "Zigbee primary channel mask"
+        default 0x07FFF800
+        help
+            2.4 GHz Zigbee channel mask (0x07FFF800 scans channels 11-26;
+            set e.g. 0x00008000 to restrict to channel 15).
+
+    config ZREL_ZB_MAX_CHILDREN
+        int "Maximum Zigbee router children"
+        range 1 32
+        default 10
+        help
+            Maximum number of end-device/child entries accepted by this router.
+
+endmenu

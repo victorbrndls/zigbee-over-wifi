@@ -12,6 +12,7 @@
 #include "sdkconfig.h"
 #include "status_led.h"
 #include "wifi_secrets.h"
+#include "zigbee_router.h"
 
 #define WIFI_RECONNECT_INTERVAL_US ((uint64_t)CONFIG_ZREL_WIFI_RETRY_INTERVAL_SEC * 1000000ULL)
 
@@ -156,4 +157,6 @@ void app_main(void)
     ESP_ERROR_CHECK(esp_wifi_set_max_tx_power(66));
     ESP_LOGI(TAG, "Wi-Fi: fresh connection state, b/g/n, 20 MHz, max TX 16.5 dBm");
     ESP_LOGI(TAG, "Connecting to %s", ZREL_WIFI_SSID);
+
+    ESP_ERROR_CHECK(zigbee_router_start());
 }
