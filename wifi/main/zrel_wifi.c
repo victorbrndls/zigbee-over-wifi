@@ -7,10 +7,12 @@
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_timer.h"
+#include "esp_vfs_eventfd.h"
 #include "esp_wifi.h"
 #include "nvs_flash.h"
 #include "sdkconfig.h"
 #include "status_led.h"
+#include "tunnel.h"
 #include "wifi_secrets.h"
 #include "zigbee_router.h"
 
@@ -67,9 +69,11 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
                  IP2STR(&event->ip_info.netmask),
                  IP2STR(&event->ip_info.gw));
         status_led_set_state(STATUS_LED_CONNECTED);
+        tunnel_set_network_up(true);
     } else if (base == IP_EVENT && id == IP_EVENT_STA_LOST_IP) {
         ESP_LOGW(TAG, "Lost IP address");
         status_led_set_state(STATUS_LED_ERROR);
+        tunnel_set_network_up(false);
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_SCAN_DONE) {
         const wifi_event_sta_scan_done_t *event = data;
         ESP_LOGI(TAG, "Scan finished (status %lu)", (unsigned long)event->status);
@@ -94,6 +98,7 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         ESP_LOGW(TAG, "Disconnected (reason %u); retrying in %d seconds",
                  event->reason, CONFIG_ZREL_WIFI_RETRY_INTERVAL_SEC);
         status_led_set_state(STATUS_LED_ERROR);
+        tunnel_set_network_up(false);
         schedule_reconnect();
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_CONNECTED) {
         wifi_ap_record_t upstream;
@@ -158,5 +163,14 @@ void app_main(void)
     ESP_LOGI(TAG, "Wi-Fi: fresh connection state, b/g/n, 20 MHz, max TX 16.5 dBm");
     ESP_LOGI(TAG, "Connecting to %s", ZREL_WIFI_SSID);
 
+    esp_vfs_eventfd_config_t eventfd_config = {
+        .max_fds = 8,
+    };
+    esp_err_t eventfd_err = esp_vfs_eventfd_register(&eventfd_config);
+    if (eventfd_err != ESP_OK && eventfd_err != ESP_ERR_INVALID_STATE) {
+        ESP_ERROR_CHECK(eventfd_err);
+    }
+
     ESP_ERROR_CHECK(zigbee_router_start());
+    ESP_ERROR_CHECK(tunnel_start());
 }

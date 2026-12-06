@@ -279,7 +279,7 @@ esp_err_t zigbee_router_start(void)
     radio_hook_init();
 
     esp_vfs_eventfd_config_t eventfd_config = {
-        .max_fds = 4,
+        .max_fds = 8,
     };
     esp_err_t err = esp_vfs_eventfd_register(&eventfd_config);
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {

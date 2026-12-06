@@ -69,3 +69,81 @@ menu "ZREL Zigbee RCP Host"
             RX frame metadata from the esp_radio_spinel pass-through hook.
 
 endmenu
+
+menu "ZREL TCP Tunnel"
+
+    choice ZREL_TUNNEL_ROLE
+        prompt "Tunnel role"
+        default ZREL_TUNNEL_ROLE_DISABLED
+        help
+            Select whether this ESP32-S3 acts as the TCP tunnel server
+            (main site), TCP tunnel client (remote site),
+            or disables the tunnel.
+
+        config ZREL_TUNNEL_ROLE_DISABLED
+            bool "Disabled"
+
+        config ZREL_TUNNEL_ROLE_SERVER
+            bool "TCP Server (main site)"
+
+        config ZREL_TUNNEL_ROLE_CLIENT
+            bool "TCP Client (remote site)"
+
+    endchoice
+
+    config ZREL_TUNNEL_PORT
+        int "Tunnel TCP port"
+        range 1024 65535
+        default 54321
+        depends on !ZREL_TUNNEL_ROLE_DISABLED
+        help
+            TCP port used for the bidirectional S3-to-S3 tunnel.
+
+    config ZREL_TUNNEL_SERVER_HOST
+        string "Tunnel server IPv4 address or hostname"
+        default ""
+        depends on ZREL_TUNNEL_ROLE_CLIENT
+        help
+            IPv4 address or hostname of the TCP server ESP32-S3.
+
+    config ZREL_TUNNEL_KEEPALIVE_MS
+        int "Application PING interval (ms)"
+        range 1000 60000
+        default 5000
+        depends on !ZREL_TUNNEL_ROLE_DISABLED
+        help
+            Interval in milliseconds between application-level PING keepalives.
+
+    config ZREL_TUNNEL_TIMEOUT_MS
+        int "Peer inactivity timeout (ms)"
+        range 3000 180000
+        default 15000
+        depends on !ZREL_TUNNEL_ROLE_DISABLED
+        help
+            Time in milliseconds without received data before disconnecting the peer.
+
+    config ZREL_TUNNEL_RECONNECT_MS
+        int "Client reconnect backoff (ms)"
+        range 500 30000
+        default 3000
+        depends on ZREL_TUNNEL_ROLE_CLIENT
+        help
+            Delay in milliseconds before retrying TCP connection on failure or disconnect.
+
+    config ZREL_TUNNEL_QUEUE_DEPTH
+        int "Bounded TX/RX Zigbee frame queue depth"
+        range 4 64
+        default 16
+        depends on !ZREL_TUNNEL_ROLE_DISABLED
+        help
+            Maximum number of queued Zigbee frames in each direction (TX and RX).
+
+    config ZREL_TUNNEL_STATS_INTERVAL_SEC
+        int "Periodic tunnel stats log interval (seconds, 0=off)"
+        range 0 300
+        default 30
+        depends on !ZREL_TUNNEL_ROLE_DISABLED
+        help
+            Interval in seconds for logging tunnel status and counters (0 disables).
+
+endmenu

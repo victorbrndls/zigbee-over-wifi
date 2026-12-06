@@ -307,13 +307,19 @@ static void flush_deferred_rx(void)
         esp_err_t err = __real_esp_radio_spinel_receive(deferred_ch, ESP_RADIO_SPINEL_ZIGBEE);
         if (err == ESP_OK) {
             portENTER_CRITICAL(&s_state_lock);
-            s_state.channel = deferred_ch;
+            if (s_state.channel != deferred_ch) {
+                s_state.channel = deferred_ch;
+                s_state.identity_seq++;
+            }
             portEXIT_CRITICAL(&s_state_lock);
         }
         ESP_LOGI(TAG, "RX_LISTEN(deferred) ch=%u -> %s", deferred_ch, esp_err_to_name(err));
     } else {
         portENTER_CRITICAL(&s_state_lock);
-        s_state.channel = deferred_ch;
+        if (s_state.channel != deferred_ch) {
+            s_state.channel = deferred_ch;
+            s_state.identity_seq++;
+        }
         portEXIT_CRITICAL(&s_state_lock);
     }
 }
@@ -430,9 +436,13 @@ esp_err_t __wrap_esp_radio_spinel_set_panid(uint16_t panid, esp_radio_spinel_idx
 {
     esp_err_t err = __real_esp_radio_spinel_set_panid(panid, idx);
     if (idx == ESP_RADIO_SPINEL_ZIGBEE) {
+        bool ok = (err == ESP_OK);
         portENTER_CRITICAL(&s_state_lock);
-        s_state.pan_id = panid;
-        s_state.pan_id_set = (err == ESP_OK);
+        if (s_state.pan_id != panid || s_state.pan_id_set != ok) {
+            s_state.pan_id = panid;
+            s_state.pan_id_set = ok;
+            s_state.identity_seq++;
+        }
         portEXIT_CRITICAL(&s_state_lock);
         ESP_LOGI(TAG, "SET PAN=0x%04x -> %s", panid, esp_err_to_name(err));
     }
@@ -443,9 +453,13 @@ esp_err_t __wrap_esp_radio_spinel_set_short_address(uint16_t short_address, esp_
 {
     esp_err_t err = __real_esp_radio_spinel_set_short_address(short_address, idx);
     if (idx == ESP_RADIO_SPINEL_ZIGBEE) {
+        bool ok = (err == ESP_OK);
         portENTER_CRITICAL(&s_state_lock);
-        s_state.short_addr = short_address;
-        s_state.short_addr_set = (err == ESP_OK);
+        if (s_state.short_addr != short_address || s_state.short_addr_set != ok) {
+            s_state.short_addr = short_address;
+            s_state.short_addr_set = ok;
+            s_state.identity_seq++;
+        }
         portEXIT_CRITICAL(&s_state_lock);
         ESP_LOGI(TAG, "SET SHORT=0x%04x -> %s", short_address, esp_err_to_name(err));
     }
@@ -456,13 +470,22 @@ esp_err_t __wrap_esp_radio_spinel_set_extended_address(uint8_t *ext_address, esp
 {
     esp_err_t err = __real_esp_radio_spinel_set_extended_address(ext_address, idx);
     if (idx == ESP_RADIO_SPINEL_ZIGBEE && ext_address) {
+        bool ok = (err == ESP_OK);
+        /* OpenThread Spinel receives big-endian otExtAddress; store little-endian wire order. */
+        uint8_t le_ext[8];
+        for (size_t i = 0; i < sizeof(le_ext); i++) {
+            le_ext[i] = ext_address[7 - i];
+        }
         portENTER_CRITICAL(&s_state_lock);
-        memcpy(s_state.ext_addr, ext_address, 8);
-        s_state.ext_addr_set = (err == ESP_OK);
+        if (memcmp(s_state.ext_addr, le_ext, sizeof(le_ext)) != 0 || s_state.ext_addr_set != ok) {
+            memcpy(s_state.ext_addr, le_ext, sizeof(le_ext));
+            s_state.ext_addr_set = ok;
+            s_state.identity_seq++;
+        }
         portEXIT_CRITICAL(&s_state_lock);
         ESP_LOGI(TAG, "SET EXT=%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x -> %s",
-                 ext_address[7], ext_address[6], ext_address[5], ext_address[4],
-                 ext_address[3], ext_address[2], ext_address[1], ext_address[0],
+                 le_ext[7], le_ext[6], le_ext[5], le_ext[4],
+                 le_ext[3], le_ext[2], le_ext[1], le_ext[0],
                  esp_err_to_name(err));
     }
     return err;
@@ -495,6 +518,7 @@ esp_err_t __wrap_esp_radio_spinel_receive(uint8_t channel, esp_radio_spinel_idx_
         portENTER_CRITICAL(&s_state_lock);
         if (s_state.channel != channel) {
             s_state.channel = channel;
+            s_state.identity_seq++;
             changed = true;
         }
         portEXIT_CRITICAL(&s_state_lock);

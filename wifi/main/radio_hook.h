@@ -10,11 +10,13 @@ extern "C" {
 typedef struct {
     uint16_t pan_id;
     uint16_t short_addr;
+    /* IEEE 802.15.4 extended address in little-endian wire order (matches esp_zb_ieee_addr_t and MAC headers). */
     uint8_t ext_addr[8];
     uint8_t channel;
     bool pan_id_set;
     bool short_addr_set;
     bool ext_addr_set;
+    uint32_t identity_seq;
     uint32_t tx_count;
     uint32_t tx_done_count;
     uint32_t tx_fail_count;
