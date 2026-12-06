@@ -877,7 +877,7 @@ static void deliver_pending_virtual_tx(void)
         ack_info.pending = false;
         ack_info.process = true;
         ack_info.channel = ch;
-        ack_info.rssi = -50;
+        ack_info.rssi = -30;
         ack_info.lqi = 255;
         ack_info.timestamp = (uint64_t)esp_timer_get_time();
 
@@ -983,7 +983,7 @@ static void drain_tunneled_rx(void)
         frame_info.pending = false;
         frame_info.process = true;
         frame_info.channel = rx_ch;
-        frame_info.rssi = -50;
+        frame_info.rssi = -30;
         frame_info.lqi = 255;
         frame_info.timestamp = (uint64_t)now_us;
 

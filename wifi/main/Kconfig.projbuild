@@ -99,6 +99,24 @@ menu "ZREL TCP Tunnel"
         help
             TCP port used for the bidirectional S3-to-S3 tunnel.
 
+    config ZREL_TUNNEL_TLS_PSK
+        bool "Encrypt and mutually authenticate tunnel with TLS-PSK"
+        default y
+        depends on !ZREL_TUNNEL_ROLE_DISABLED && MBEDTLS_PSK_MODES
+        help
+            Enables TLS 1.2 PSK encryption and mutual authentication for the
+            S3-to-S3 tunnel. Uses ZREL_TUNNEL_PSK (hex) and optional
+            ZREL_TUNNEL_PSK_ID defined in wifi_secrets.h.
+
+    config ZREL_TUNNEL_HANDSHAKE_TIMEOUT_MS
+        int "TLS handshake timeout (ms)"
+        range 1000 15000
+        default 3000
+        depends on ZREL_TUNNEL_TLS_PSK
+        help
+            Unauthenticated or stalled incoming sockets are closed after this
+            timeout without disturbing an active authenticated peer.
+
     config ZREL_TUNNEL_SERVER_HOST
         string "Tunnel server IPv4 address or hostname"
         default ""

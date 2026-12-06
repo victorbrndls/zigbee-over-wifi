@@ -18,9 +18,17 @@
 
 #define WIFI_RECONNECT_INTERVAL_US ((uint64_t)CONFIG_ZREL_WIFI_RETRY_INTERVAL_SEC * 1000000ULL)
 
-_Static_assert(sizeof(ZREL_WIFI_SSID) > 1 && sizeof(ZREL_WIFI_SSID) <= 33,
+#if CONFIG_ZREL_TUNNEL_ROLE_CLIENT && defined(ZREL_CLIENT_WIFI_SSID) && defined(ZREL_CLIENT_WIFI_PASSWORD)
+#define ZREL_ACTIVE_WIFI_SSID     ZREL_CLIENT_WIFI_SSID
+#define ZREL_ACTIVE_WIFI_PASSWORD ZREL_CLIENT_WIFI_PASSWORD
+#else
+#define ZREL_ACTIVE_WIFI_SSID     ZREL_WIFI_SSID
+#define ZREL_ACTIVE_WIFI_PASSWORD ZREL_WIFI_PASSWORD
+#endif
+
+_Static_assert(sizeof(ZREL_ACTIVE_WIFI_SSID) > 1 && sizeof(ZREL_ACTIVE_WIFI_SSID) <= 33,
                "Wi-Fi SSID must contain 1-32 bytes");
-_Static_assert(sizeof(ZREL_WIFI_PASSWORD) >= 9 && sizeof(ZREL_WIFI_PASSWORD) <= 64,
+_Static_assert(sizeof(ZREL_ACTIVE_WIFI_PASSWORD) >= 9 && sizeof(ZREL_ACTIVE_WIFI_PASSWORD) <= 64,
                "Wi-Fi passphrase must contain 8-63 bytes");
 
 static const char *TAG = "zrel_wifi";
@@ -145,8 +153,8 @@ void app_main(void)
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     wifi_config_t sta = {
         .sta = {
-            .ssid = ZREL_WIFI_SSID,
-            .password = ZREL_WIFI_PASSWORD,
+            .ssid = ZREL_ACTIVE_WIFI_SSID,
+            .password = ZREL_ACTIVE_WIFI_PASSWORD,
             .scan_method = WIFI_ALL_CHANNEL_SCAN,
             .threshold.authmode = WIFI_AUTH_WPA2_PSK,
             .sae_pwe_h2e = WPA3_SAE_PWE_BOTH,
@@ -161,7 +169,7 @@ void app_main(void)
     // 0.25 dBm units: cap Wi-Fi transmit power at 16.5 dBm.
     ESP_ERROR_CHECK(esp_wifi_set_max_tx_power(66));
     ESP_LOGI(TAG, "Wi-Fi: fresh connection state, b/g/n, 20 MHz, max TX 16.5 dBm");
-    ESP_LOGI(TAG, "Connecting to %s", ZREL_WIFI_SSID);
+    ESP_LOGI(TAG, "Connecting to %s", ZREL_ACTIVE_WIFI_SSID);
 
     esp_vfs_eventfd_config_t eventfd_config = {
         .max_fds = 8,

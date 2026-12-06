@@ -45,6 +45,7 @@ typedef struct {
     uint32_t ping_tx;
     uint32_t pong_rx;
     uint32_t reconnects;
+    uint32_t tls_rejected;
     int32_t last_rtt_ms;
 } tunnel_stats_t;
 

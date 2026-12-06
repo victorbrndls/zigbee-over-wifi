@@ -1,7 +1,7 @@
 idf_component_register(SRCS "zrel_wifi.c" "status_led.c" "zigbee_router.c" "radio_hook.c" "tunnel.c"
                        INCLUDE_DIRS "."
                        PRIV_REQUIRES esp_wifi esp_event esp_netif nvs_flash esp_timer esp_driver_rmt
-                                     esp_driver_uart vfs lwip ieee802154 openthread espressif__esp-zigbee-lib espressif__esp-zboss-lib)
+                                     esp_driver_uart vfs lwip mbedtls ieee802154 openthread espressif__esp-zigbee-lib espressif__esp-zboss-lib)
 
 target_link_libraries(${COMPONENT_LIB} INTERFACE
     -Wl,--wrap=esp_radio_spinel_set_callbacks
