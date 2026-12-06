@@ -21,6 +21,11 @@ typedef struct {
     uint32_t tx_done_count;
     uint32_t tx_fail_count;
     uint32_t rx_count;
+    uint32_t vtx_unicast_ok;
+    uint32_t vtx_unicast_fail;
+    uint32_t tx_bcast_mirrored;
+    uint32_t vrx_injected;
+    uint32_t vrx_dropped;
 } radio_hook_local_state_t;
 
 /**

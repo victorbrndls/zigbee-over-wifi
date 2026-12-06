@@ -71,6 +71,14 @@ bool tunnel_is_connected(void);
 bool tunnel_get_peer_identity(tunnel_peer_identity_t *out_peer);
 
 /**
+ * @brief Copy the most recently received peer HELLO identity snapshot.
+ *
+ * Updates @p out_peer->online to reflect the current TCP connection state.
+ * Returns true if a peer HELLO has been received at least once since boot.
+ */
+bool tunnel_get_last_peer_identity(tunnel_peer_identity_t *out_peer);
+
+/**
  * @brief Copy the cumulative tunnel frame, drop, keepalive, and reconnect counters.
  */
 void tunnel_get_stats(tunnel_stats_t *out_stats);

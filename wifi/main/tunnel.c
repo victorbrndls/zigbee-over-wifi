@@ -97,6 +97,7 @@ static bool s_started;
 static bool s_net_up;
 static bool s_connected;
 static tunnel_peer_identity_t s_peer;
+static tunnel_peer_identity_t s_last_peer;
 static tunnel_stats_t s_stats = {
     .last_rtt_ms = -1,
 };
@@ -243,6 +244,7 @@ static void disconnect_peer(tunnel_ctx_t *ctx, const char *reason)
     xSemaphoreTake(s_mutex, portMAX_DELAY);
     s_connected = false;
     memset(&s_peer, 0, sizeof(s_peer));
+    s_last_peer.online = false;
     s_stats.last_rtt_ms = -1;
     drain_queues_locked(&tx_dropped, &rx_dropped);
     uint32_t total_tx_drop = s_stats.dropped_tx_frames;
@@ -301,6 +303,7 @@ static void on_peer_connected(tunnel_ctx_t *ctx, int fd, const char *ip_str, uin
     s_connected = true;
     memset(&s_peer, 0, sizeof(s_peer));
     s_peer.online = true;
+    s_last_peer.online = true;
     s_stats.last_rtt_ms = -1;
     if (ctx->ever_connected) {
         s_stats.reconnects++;
@@ -494,6 +497,7 @@ static bool handle_rx_packet(tunnel_ctx_t *ctx, uint8_t msg_type, const uint8_t 
         xSemaphoreTake(s_mutex, portMAX_DELAY);
         bool changed = !peer_identity_equal(&s_peer, &next);
         s_peer = next;
+        s_last_peer = next;
         s_stats.hello_rx++;
         xSemaphoreGive(s_mutex);
 
@@ -843,15 +847,18 @@ static void maybe_log_stats(tunnel_ctx_t *ctx, int64_t now_us, bool net_up)
 
     tunnel_stats_t stats;
     tunnel_peer_identity_t peer;
+    radio_hook_local_state_t local;
     bool connected = tunnel_get_peer_identity(&peer);
     tunnel_get_stats(&stats);
+    radio_hook_get_state(&local);
 
     if (connected && peer.hello_received) {
         ESP_LOGI(TAG,
                  "Stats [%s] UP (%s:%u peer=0x%04x PAN=0x%04x ch=%u IEEE=%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x) "
                  "tx=%" PRIu32 " rx=%" PRIu32 " drop_tx=%" PRIu32 " drop_rx=%" PRIu32
                  " hello=%" PRIu32 "/%" PRIu32 " ping=%" PRIu32 "/%" PRIu32
-                 " rtt=%" PRId32 "ms rec=%" PRIu32,
+                 " rtt=%" PRId32 "ms rec=%" PRIu32
+                 " vtx=%" PRIu32 "/%" PRIu32 " mir=%" PRIu32 " vrx=%" PRIu32 "/%" PRIu32,
                  role_str(),
                  ctx->peer_ip, ctx->peer_port,
                  peer.short_addr, peer.pan_id, peer.channel,
@@ -861,17 +868,24 @@ static void maybe_log_stats(tunnel_ctx_t *ctx, int64_t now_us, bool net_up)
                  stats.dropped_tx_frames, stats.dropped_rx_frames,
                  stats.hello_tx, stats.hello_rx,
                  stats.ping_tx, stats.pong_rx,
-                 stats.last_rtt_ms, stats.reconnects);
+                 stats.last_rtt_ms, stats.reconnects,
+                 local.vtx_unicast_ok, local.vtx_unicast_fail,
+                 local.tx_bcast_mirrored,
+                 local.vrx_injected, local.vrx_dropped);
     } else {
         ESP_LOGI(TAG,
                  "Stats [%s] %s net=%s tx=%" PRIu32 " rx=%" PRIu32
-                 " drop_tx=%" PRIu32 " drop_rx=%" PRIu32 " rec=%" PRIu32,
+                 " drop_tx=%" PRIu32 " drop_rx=%" PRIu32 " rec=%" PRIu32
+                 " vtx=%" PRIu32 "/%" PRIu32 " mir=%" PRIu32 " vrx=%" PRIu32 "/%" PRIu32,
                  role_str(),
                  connected ? "UP(no-hello)" : "DOWN",
                  net_up ? "up" : "down",
                  stats.tx_frames, stats.rx_frames,
                  stats.dropped_tx_frames, stats.dropped_rx_frames,
-                 stats.reconnects);
+                 stats.reconnects,
+                 local.vtx_unicast_ok, local.vtx_unicast_fail,
+                 local.tx_bcast_mirrored,
+                 local.vrx_injected, local.vrx_dropped);
     }
 #else
     (void)ctx;
@@ -1153,6 +1167,23 @@ bool tunnel_get_peer_identity(tunnel_peer_identity_t *out_peer)
     return online;
 }
 
+bool tunnel_get_last_peer_identity(tunnel_peer_identity_t *out_peer)
+{
+    if (!out_peer) {
+        return false;
+    }
+    if (!s_mutex) {
+        memset(out_peer, 0, sizeof(*out_peer));
+        return false;
+    }
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    *out_peer = s_last_peer;
+    out_peer->online = s_connected;
+    bool has_hello = s_last_peer.hello_received;
+    xSemaphoreGive(s_mutex);
+    return has_hello;
+}
+
 void tunnel_get_stats(tunnel_stats_t *out_stats)
 {
     if (!out_stats) {
@@ -1239,6 +1270,14 @@ bool tunnel_is_connected(void)
 }
 
 bool tunnel_get_peer_identity(tunnel_peer_identity_t *out_peer)
+{
+    if (out_peer) {
+        memset(out_peer, 0, sizeof(*out_peer));
+    }
+    return false;
+}
+
+bool tunnel_get_last_peer_identity(tunnel_peer_identity_t *out_peer)
 {
     if (out_peer) {
         memset(out_peer, 0, sizeof(*out_peer));

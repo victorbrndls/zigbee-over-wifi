@@ -3,6 +3,7 @@
 #include <inttypes.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #include "driver/uart.h"
 #include "esp_check.h"
@@ -13,6 +14,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "ha/esp_zigbee_ha_standard.h"
+#include "nwk/esp_zigbee_nwk.h"
 #include "radio_hook.h"
 #include "sdkconfig.h"
 #include "zcl/esp_zigbee_zcl_basic.h"
@@ -22,8 +24,10 @@
 #define ZIGBEE_TASK_PRIORITY          5
 #define ZIGBEE_INIT_RETRY_DELAY_MS    1000
 #define ZIGBEE_STEER_RETRY_DELAY_MS   3000
+#define ZIGBEE_NEIGHBOR_LOG_INTERVAL_MS 30000
 
 static const char *TAG = "zrel_zb_router";
+static bool s_neighbor_log_scheduled;
 
 static const char *bdb_status_to_str(esp_zb_bdb_commissioning_status_t status)
 {
@@ -60,6 +64,106 @@ static const char *bdb_status_to_str(esp_zb_bdb_commissioning_status_t status)
         return "DEV_ANNCE_SEND_FAILURE";
     default:
         return "UNKNOWN";
+    }
+}
+
+static const char *rel_to_str(uint8_t rel)
+{
+    switch (rel) {
+    case ESP_ZB_NWK_RELATIONSHIP_PARENT:
+        return "parent";
+    case ESP_ZB_NWK_RELATIONSHIP_CHILD:
+        return "child";
+    case ESP_ZB_NWK_RELATIONSHIP_SIBLING:
+        return "sibling";
+    default:
+        return "other";
+    }
+}
+
+static void log_neighbor_and_route_tables(uint8_t param)
+{
+    (void)param;
+    esp_zb_scheduler_alarm(log_neighbor_and_route_tables, 0, ZIGBEE_NEIGHBOR_LOG_INTERVAL_MS);
+
+    esp_zb_nwk_info_iterator_t iter = ESP_ZB_NWK_INFO_ITERATOR_INIT;
+    esp_zb_nwk_neighbor_info_t nbr;
+    esp_zb_nwk_neighbor_info_t nbrs[32];
+    size_t count = 0;
+
+    while (count < 32 && esp_zb_nwk_get_next_neighbor(&iter, &nbr) == ESP_OK) {
+        nbrs[count++] = nbr;
+    }
+
+    if (count == 0) {
+        ESP_LOGI(TAG, "Neighbors (0)");
+    } else if (count <= 4) {
+        char line[256];
+        size_t off = 0;
+        for (size_t i = 0; i < count && off + 1 < sizeof(line); i++) {
+            int n = snprintf(line + off, sizeof(line) - off,
+                             "%s[0x%04x %s lqi=%u rssi=%d cost=%u age=%u]",
+                             i == 0 ? "" : " ",
+                             nbrs[i].short_addr,
+                             rel_to_str(nbrs[i].relationship),
+                             nbrs[i].lqi,
+                             (int)nbrs[i].rssi,
+                             nbrs[i].outgoing_cost,
+                             nbrs[i].age);
+            if (n < 0 || (size_t)n >= sizeof(line) - off) {
+                off = sizeof(line) - 1;
+                break;
+            }
+            off += (size_t)n;
+        }
+        ESP_LOGI(TAG, "Neighbors (%u): %s", (unsigned int)count, line);
+    } else {
+        ESP_LOGI(TAG, "Neighbors (%u):", (unsigned int)count);
+        for (size_t i = 0; i < count; i++) {
+            ESP_LOGI(TAG, "  [0x%04x %s lqi=%u rssi=%d cost=%u age=%u]",
+                     nbrs[i].short_addr,
+                     rel_to_str(nbrs[i].relationship),
+                     nbrs[i].lqi,
+                     (int)nbrs[i].rssi,
+                     nbrs[i].outgoing_cost,
+                     nbrs[i].age);
+        }
+    }
+
+    esp_zb_nwk_info_iterator_t riter = ESP_ZB_NWK_INFO_ITERATOR_INIT;
+    esp_zb_nwk_route_info_t route;
+    char rline[256];
+    size_t roff = 0;
+    size_t rcount = 0;
+    for (size_t i = 0; i < 32 && esp_zb_nwk_get_next_route(&riter, &route) == ESP_OK; i++) {
+        if (route.dest_addr == 0xFFFFU && route.next_hop_addr == 0xFFFFU) {
+            continue;
+        }
+        rcount++;
+        if (roff + 1 < sizeof(rline)) {
+            int n = snprintf(rline + roff, sizeof(rline) - roff,
+                             "%s[dst=0x%04x via=0x%04x st=%u]",
+                             rcount == 1 ? "" : " ",
+                             route.dest_addr,
+                             route.next_hop_addr,
+                             (unsigned int)route.flags.status);
+            if (n > 0 && (size_t)n < sizeof(rline) - roff) {
+                roff += (size_t)n;
+            } else {
+                roff = sizeof(rline) - 1;
+            }
+        }
+    }
+    if (rcount > 0) {
+        ESP_LOGI(TAG, "Routes (%u): %s", (unsigned int)rcount, rline);
+    }
+}
+
+static void ensure_neighbor_logger_started(void)
+{
+    if (!s_neighbor_log_scheduled) {
+        s_neighbor_log_scheduled = true;
+        esp_zb_scheduler_alarm(log_neighbor_and_route_tables, 0, ZIGBEE_NEIGHBOR_LOG_INTERVAL_MS);
     }
 }
 
@@ -149,6 +253,7 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal_struct)
                 esp_zb_bdb_start_top_level_commissioning(ESP_ZB_BDB_MODE_NETWORK_STEERING);
             } else {
                 log_network_info("Device rebooted on existing network");
+                ensure_neighbor_logger_started();
             }
         } else {
             ESP_LOGW(TAG, "Zigbee startup failed (%s); retrying init in %d ms",
@@ -161,6 +266,7 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal_struct)
     case ESP_ZB_BDB_SIGNAL_STEERING:
         if (err_status == ESP_OK) {
             log_network_info("Joined Zigbee network");
+            ensure_neighbor_logger_started();
         } else {
             esp_zb_bdb_commissioning_status_t bdb_status = esp_zb_get_bdb_commissioning_status();
             ESP_LOGW(TAG,
@@ -276,8 +382,6 @@ static void zigbee_router_task(void *arg)
 
 esp_err_t zigbee_router_start(void)
 {
-    radio_hook_init();
-
     esp_vfs_eventfd_config_t eventfd_config = {
         .max_fds = 8,
     };
@@ -286,6 +390,8 @@ esp_err_t zigbee_router_start(void)
         ESP_LOGE(TAG, "Failed to register eventfd VFS: %s", esp_err_to_name(err));
         return err;
     }
+
+    radio_hook_init();
 
     esp_zb_platform_config_t platform_cfg = {
         .radio_config = {
