@@ -1,0 +1,18 @@
+menu "ZREL Wi-Fi Configuration"
+
+    config ZREL_STATUS_LED_GPIO
+        int "Onboard WS2812 RGB LED GPIO"
+        range 0 48
+        default 48
+        help
+            GPIO connected to the onboard WS2812/SK6812 RGB status LED
+            (GPIO 48 on ESP32-S3-N16R8 / DevKitC-1 v1.0, GPIO 38 on v1.1).
+
+    config ZREL_WIFI_RETRY_INTERVAL_SEC
+        int "Wi-Fi reconnect retry interval (seconds)"
+        range 5 60
+        default 12
+        help
+            Delay in seconds between Wi-Fi scan/connect retries when disconnected.
+
+endmenu

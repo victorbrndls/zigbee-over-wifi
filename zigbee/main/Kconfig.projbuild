@@ -1,0 +1,31 @@
+menu "ZREL Zigbee RCP"
+
+    config ZREL_RCP_UART_PORT
+        int "Spinel UART port"
+        default 1
+        range 0 1
+        help
+            UART peripheral used for the Spinel link to the ESP32-S3.
+            Keep UART1 so UART0/USB remains available for flashing and logs.
+
+    config ZREL_RCP_UART_RX_PIN
+        int "Spinel UART RX GPIO"
+        default 4
+        range 0 25
+        help
+            ESP32-C6 GPIO connected to the ESP32-S3 TX pin.
+
+    config ZREL_RCP_UART_TX_PIN
+        int "Spinel UART TX GPIO"
+        default 5
+        range 0 25
+        help
+            ESP32-C6 GPIO connected to the ESP32-S3 RX pin.
+
+    config ZREL_RCP_UART_BAUD_RATE
+        int "Spinel UART baud rate"
+        default 460800
+        help
+            Baud rate for Spinel over UART (must match the ESP32-S3 host).
+
+endmenu

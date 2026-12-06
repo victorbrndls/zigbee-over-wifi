@@ -1,0 +1,8 @@
+/build/
+/managed_components/
+/backups/
+/sdkconfig
+/sdkconfig.old
+/.idf-env*
+/tools/__pycache__/
+*.log

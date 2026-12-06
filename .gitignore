@@ -1,0 +1,35 @@
+# ESP-IDF build and generated files
+build/
+managed_components/
+backups/
+sdkconfig
+sdkconfig.old
+.idf-env*
+
+# Secrets and local environment files
+*_secrets.h
+.env
+.env.*
+
+# Clangd / CMake / Python caches
+.cache/
+compile_commands.json
+__pycache__/
+*.py[cod]
+.venv/
+
+# IDE and editor files (machine-specific paths, ports, and caches)
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Logs and crash dumps
+*.log
+*.dmp
+
+# OS files
+.DS_Store
+Thumbs.db
+Desktop.ini

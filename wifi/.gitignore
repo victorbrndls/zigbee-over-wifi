@@ -1,0 +1,9 @@
+/build/
+/managed_components/
+/backups/
+/sdkconfig
+/sdkconfig.old
+/main/wifi_secrets.h
+/.idf-env*
+/tools/__pycache__/
+*.log
