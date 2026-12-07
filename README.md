@@ -1,49 +1,233 @@
-# Zigbee Mesh Extension over IP
+# zrel-esp
 
-**Status** · Design and bench test plan. The ESP32-S3 + ESP32-C6 radio setup is documented by Espressif. The Zigbee link between the two routers is the part this project must implement and validate.
+Extend an existing Zigbee mesh (such as Zigbee2MQTT / Home Assistant) across a LAN or WAN—including over a bare cellular phone hotspot—using two **ESP32-S3 + ESP32-C6** hardware pairs linked by an encrypted **TLS-PSK** TCP tunnel.
 
-## Goal
+- **Keep existing pairings & entities:** Move already-paired Zigbee devices to a remote site while keeping your coordinator (e.g., Sonoff USB dongle + Zigbee2MQTT) at the main site—no re-pairing or recreating Home Assistant entities required.
+- **Standard Zigbee Routers:** Both ESP32-S3 nodes join the coordinator's PAN as standard Zigbee Routers (`ZREL` / `ESP32-S3-Router`).
+- **Zero ESP-IDF patches:** Intercepts `esp_radio_spinel_*` C symbols via GCC linker wrapping (`-Wl,--wrap=...`) to bridge two routers over IP while keeping 802.15.4 MAC ACKs and retries local on each ESP32-C6 radio coprocessor.
+- **Hardened WAN transport:** TLS 1.2 PSK mutual authentication and AEAD encryption, authenticate-before-replace with a short handshake timeout, bounded frame queues, and discard-on-disconnect so outage-queued commands never execute after reconnect.
 
-Extend an existing Zigbee2MQTT mesh from the main site to a remote site. Keep the Sonoff USB coordinator and Zigbee2MQTT instance at the main site. Move already-paired devices in stages and control them through their existing Home Assistant entities. At the remote site, an ESP32-S3 uses a phone hotspot for Internet access.
+---
 
-## Hardware and topology
+## Architecture & Topology
 
-| Location | ESP32-S3 | ESP32-C6 |
+```mermaid
+flowchart LR
+    Coord["Coordinator\n(e.g., Zigbee2MQTT)"] <-->|"802.15.4 RF"| C6A["Site A\nESP32-C6 (RCP)"]
+    C6A <-->|"UART1 Spinel\n(Host ↔ RCP)"| S3A["Site A\nESP32-S3 (Router / TLS-PSK Server)"]
+    S3A <==>|"Bidirectional TLS-PSK TCP Tunnel"| S3B["Site B\nESP32-S3 (Router / TLS-PSK Client)"]
+    S3B <-->|"UART1 Spinel\n(Host ↔ RCP)"| C6B["Site B\nESP32-C6 (RCP)"]
+    C6B <-->|"802.15.4 RF"| Dev["Remote Zigbee Devices\n(Mains, Battery, New Joins)"]
+```
+
+- **Host / RCP per site (`wifi/` + `zigbee/`):** Each ESP32-S3 runs the Zigbee Router stack (`esp-zigbee-lib` / `esp-zboss-lib` in `ZB_RADIO_MODE_UART_RCP` mode) and controls its local ESP32-C6 802.15.4 Radio Co-Processor over `UART1` via Spinel.
+- **Server / Client tunnel (`wifi/`):** Both ESP32-S3 boards run the same firmware, configured as `TCP Server` (Site A, main network) or `TCP Client` (Site B, remote site / phone hotspot) via `menuconfig`.
+
+---
+
+## How It Works
+
+### Spinel Radio Hook (`wifi/main/radio_hook.c`)
+
+- Wraps `esp_radio_spinel_set_callbacks`, `esp_radio_spinel_set_panid`, `esp_radio_spinel_set_short_address`, `esp_radio_spinel_set_extended_address`, `esp_radio_spinel_receive`, `esp_radio_spinel_transmit`, `esp_radio_spinel_radio_update`, and `esp_radio_spinel_radio_process` at link time (`wifi/main/CMakeLists.txt`).
+- **Unicast forwarding:** Intercepts frames addressed to the remote peer's Zigbee short or extended address and sends them over the tunnel, synthesizing a local MAC ACK when the tunnel is up (or `NO_ACK` when down).
+- **Broadcast mirroring & loop prevention:** Mirrors outgoing broadcasts across the tunnel and suppresses reflected or duplicate broadcasts using a 16-entry ring buffer with a `500 ms` deduplication window.
+- **Non-blocking RX injection:** Wakes the Zigbee task's `select()` mainloop via `eventfd` when tunneled frames arrive and delivers them through the registered `receive_done` callback.
+- **ESP-IDF v5.5.1 `RadioSpinel::Receive()` race workaround:** Defers `esp_radio_spinel_receive()` calls while an RF transmission is in flight until `transmit_done` or `transmit_failed` fires, preventing cleared `mTxRadioTid` state during commissioning/TCLK exchange.
+
+### Encrypted Tunnel (`wifi/main/tunnel.c`)
+
+- **Binary framing:** Length-checked packets (`"ZR"` magic, protocol version `1`) carrying `HELLO` (PAN ID, channel, short address, IEEE extended address), `PING`/`PONG` keepalives, and `ZIGBEE_FRAME` PSDUs.
+- **TLS 1.2 PSK:** Uses mbedTLS with `MBEDTLS_TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256` (fallback `MBEDTLS_TLS_PSK_WITH_AES_128_GCM_SHA256`) for mutual authentication and transport encryption.
+- **Authenticate-before-replace:** Incoming sockets must complete the TLS-PSK handshake within `CONFIG_ZREL_TUNNEL_HANDSHAKE_TIMEOUT_MS` (default `3000 ms`) before promoting or replacing an active peer connection, so unauthenticated port scans cannot disrupt a live session.
+- **Bounded queues & stale-frame discard:** TX and RX queues are bounded (`CONFIG_ZREL_TUNNEL_QUEUE_DEPTH`, default `16`) and flushed on disconnect. The client re-resolves `CONFIG_ZREL_TUNNEL_SERVER_HOST` on every reconnect to stay resilient to DDNS IP updates.
+
+---
+
+## Hardware & Wiring
+
+You need **two ESP32-S3 boards** (16 MB flash, e.g., ESP32-S3-N16R8 / DevKitC-1) and **two ESP32-C6 boards**—one S3+C6 pair per site.
+
+| Board | Firmware | Flash | UART1 (Spinel Link) | Console / Flashing | Notes |
+| --- | --- | --- | --- | --- | --- |
+| **ESP32-S3** | `wifi/` | 16 MB | `TX = GPIO17`, `RX = GPIO18`, `460800` baud | `UART0` / USB | Onboard WS2812 RGB LED on `GPIO48` (`GPIO38` on DevKitC-1 v1.1). |
+| **ESP32-C6** | `zigbee/` | — | `RX = GPIO4`, `TX = GPIO5`, `460800` baud | `UART0` / USB | Wi-Fi/BLE coexistence disabled (`CONFIG_ESP_COEX_SW_COEXIST_ENABLE=n`). |
+
+**Crossed UART1 wiring for each S3–C6 pair (3.3 V logic):**
+
+- `S3 GPIO17 (TX)` → `C6 GPIO4 (RX)`
+- `S3 GPIO18 (RX)` ← `C6 GPIO5 (TX)`
+- `S3 GND` ↔ `C6 GND`
+
+Keep USB cables/power separate from the UART1 wires so each board retains its `UART0` USB console for flashing and serial logs.
+
+---
+
+## Repository Structure
+
+```text
+zrel-esp/
+├── wifi/                        # ESP32-S3 firmware (Zigbee Router + Spinel hook + TLS-PSK tunnel)
+│   ├── main/
+│   │   ├── zrel_wifi.c          # Wi-Fi STA setup, reconnects, eventfd, task startup
+│   │   ├── zigbee_router.c      # ESP-Zigbee Router stack & neighbor/route logging
+│   │   ├── radio_hook.c         # -Wl,--wrap Spinel tap, virtual unicast/broadcast forwarding
+│   │   ├── tunnel.c             # TLS-PSK TCP server/client, binary framing, keepalives
+│   │   ├── status_led.c         # RMT WS2812B status LED driver
+│   │   ├── wifi_secrets.h.example
+│   │   └── Kconfig.projbuild
+│   ├── partitions.csv           # 2 MB factory app + zb_storage (16K) + zb_fct (4K)
+│   └── sdkconfig.defaults
+└── zigbee/                      # ESP32-C6 firmware (OpenThread 802.15.4 UART Spinel RCP)
+    ├── main/
+    │   ├── zrel_zigbee_rcp.c    # RCP initialization & mainloop
+    │   ├── zrel_zigbee_rcp.h
+    │   └── Kconfig.projbuild
+    └── sdkconfig.defaults
+```
+
+---
+
+## Getting Started (Build & Flash)
+
+### Prerequisites
+
+- **ESP-IDF `>= 5.5.0`** (tested with **v5.5.1**).
+- `espressif/esp-zigbee-lib` and `espressif/esp-zboss-lib` (`~1.6.0`, tested with **1.6.9**) are downloaded automatically by the IDF Component Manager from [`wifi/main/idf_component.yml`](wifi/main/idf_component.yml).
+
+> **Windows note:** If you use the VS Code ESP-IDF extension on Windows, you can run `.\tools\idf.ps1 ...` inside `wifi/` or `zigbee/` instead of activating an `idf.py` shell manually.
+
+### 1. Flash Both ESP32-C6 Boards (RCP)
+
+```bash
+cd zigbee
+idf.py set-target esp32c6
+idf.py build flash monitor
+```
+
+### 2. Create `wifi/main/wifi_secrets.h`
+
+Copy [`wifi/main/wifi_secrets.h.example`](wifi/main/wifi_secrets.h.example) to `wifi/main/wifi_secrets.h` (gitignored via `*_secrets.h`):
+
+```c
+#pragma once
+
+/* Home / server-site Wi-Fi credentials */
+#define ZREL_WIFI_SSID "your-home-ssid"
+#define ZREL_WIFI_PASSWORD "your-home-password"
+
+/*
+ * Optional phone hotspot / client-site Wi-Fi credentials.
+ * When CONFIG_ZREL_TUNNEL_ROLE_CLIENT=y and both macros are defined,
+ * zrel_wifi.c connects using these instead of ZREL_WIFI_SSID/PASSWORD.
+ */
+#define ZREL_CLIENT_WIFI_SSID "your-hotspot-ssid"
+#define ZREL_CLIENT_WIFI_PASSWORD "your-hotspot-password"
+
+/*
+ * TLS-PSK identity and 16-64 byte hex pre-shared key (recommend 32 bytes /
+ * 64 hex chars, e.g. `openssl rand -hex 32`). Must match on both S3s.
+ */
+#define ZREL_TUNNEL_PSK_ID "zrel-v1"
+#define ZREL_TUNNEL_PSK "replace-with-64-hex-chars"
+```
+
+### 3. Build & Flash Site A ESP32-S3 (TCP Server)
+
+```bash
+cd wifi
+idf.py set-target esp32s3
+idf.py menuconfig
+```
+
+In `menuconfig`:
+1. Under **ZREL Wi-Fi Configuration**, adjust `ZREL_STATUS_LED_GPIO` if your board's RGB LED is on `GPIO38` instead of `GPIO48`.
+2. Under **ZREL TCP Tunnel**:
+   - Set **Tunnel role** → **TCP Server**.
+   - Confirm **Tunnel TCP port** (default `54321`) and **Encrypt and mutually authenticate tunnel with TLS-PSK** (`y`).
+3. Save and flash:
+
+```bash
+idf.py build flash monitor
+```
+
+### 4. Build & Flash Site B ESP32-S3 (TCP Client)
+
+With the same `wifi/main/wifi_secrets.h` (matching `ZREL_TUNNEL_PSK_ID` and `ZREL_TUNNEL_PSK`), reconfigure `menuconfig` for the remote board:
+
+1. Under **ZREL TCP Tunnel**:
+   - Set **Tunnel role** → **TCP Client**.
+   - Set **Tunnel server IPv4 address or hostname** (`CONFIG_ZREL_TUNNEL_SERVER_HOST`) to Site A's LAN IP (for bench tests) or your DDNS hostname / public IP (for WAN/hotspot deployment).
+   - Set **Tunnel TCP port** (`CONFIG_ZREL_TUNNEL_PORT`) to the server's internal port (LAN) or your router's forwarded external TCP port (WAN).
+2. Save and flash:
+
+```bash
+idf.py build flash monitor
+```
+
+---
+
+## Pairing & Deployment
+
+1. **Initial Zigbee join (within coordinator RF range):** Enable Permit Join on your Zigbee coordinator (e.g., Zigbee2MQTT) and power on both S3+C6 pairs within RF range. Each joins the PAN as a Zigbee Router (`ZREL` / `ESP32-S3-Router`) and persists its network state in `zb_storage` across reboots.
+2. **WAN / Phone Hotspot setup (Site A router):**
+   - Assign Site A's ESP32-S3 a static DHCP lease on your home router.
+   - Forward an external TCP port on your router to Site A's `CONFIG_ZREL_TUNNEL_PORT` (`54321` by default).
+   - Configure a DDNS hostname pointing to your home WAN IP so PPPoE/DHCP IP renewals do not require reflashing Site B.
+   - Test WAN connectivity from cellular data / a phone hotspot rather than home Wi-Fi (many consumer routers do not support NAT loopback).
+3. **Remote deployment:** Move Site B's S3+C6 pair and your already-paired Zigbee devices to the remote location. Once Site B associates with the remote Wi-Fi or phone hotspot and completes the TLS-PSK handshake, both routers establish a neighbor link over the tunnel and forward Zigbee traffic transparently—supporting mains-powered devices, battery sensors, and commissioning new devices through the tunnel.
+
+---
+
+## Status LED (ESP32-S3)
+
+The onboard WS2812B LED (`wifi/main/status_led.c`) reflects Wi-Fi state:
+
+| Pattern | Meaning |
+| --- | --- |
+| Blinking blue | Connecting / scanning for Wi-Fi |
+| Steady green | Connected to Wi-Fi (IPv4 acquired) |
+| Steady red | Disconnected or IP lost (retrying every `CONFIG_ZREL_WIFI_RETRY_INTERVAL_SEC`, default `12 s`) |
+| Off | Idle / uninitialized |
+
+---
+
+## Configuration Reference (`menuconfig`)
+
+| Option | Default | Description |
 | --- | --- | --- |
-| Main site | Runs the Zigbee router stack and tunnel endpoint. Connects to home Wi-Fi. | Runs the 802.15.4 radio coprocessor. Communicates with the Sonoff and the local mesh over Zigbee. |
-| Remote site | Runs the Zigbee router stack and tunnel endpoint. Joins the phone hotspot as a Wi-Fi client. | Runs the 802.15.4 radio coprocessor. Communicates with nearby devices over Zigbee. |
+| `ZREL_STATUS_LED_GPIO` | `48` | Onboard WS2812/SK6812 RGB LED GPIO (`48` or `38`). |
+| `ZREL_WIFI_RETRY_INTERVAL_SEC` | `12` | Delay between Wi-Fi reconnect attempts. |
+| `ZREL_ZB_RCP_UART_PORT` | `1` | Spinel UART peripheral (`UART1`, keeping `UART0` for USB console). |
+| `ZREL_ZB_RCP_UART_RX_PIN` / `TX_PIN` | `18` / `17` | S3 GPIOs wired to C6 TX (`GPIO5`) and RX (`GPIO4`). |
+| `ZREL_ZB_RCP_UART_BAUD_RATE` | `460800` | Spinel UART baud rate (must match `zigbee/`). |
+| `ZREL_ZB_CHANNEL_MASK` | `0x07FFF800` | Primary 2.4 GHz channel mask (all channels 11–26 by default). |
+| `ZREL_ZB_MAX_CHILDREN` | `10` | Maximum Zigbee child/end-device entries per router. |
+| `ZREL_RADIO_HOOK_TRACE` | `y` | Log parsed 802.15.4 headers and hook TX/RX events. |
+| `ZREL_TUNNEL_ROLE` | `Disabled` | `Disabled`, `TCP Server`, or `TCP Client`. |
+| `ZREL_TUNNEL_PORT` | `54321` | Tunnel TCP listen port (Server) or target port (Client). |
+| `ZREL_TUNNEL_TLS_PSK` | `y` | Enable TLS 1.2 PSK encryption and mutual authentication. |
+| `ZREL_TUNNEL_HANDSHAKE_TIMEOUT_MS` | `3000` | Timeout before dropping unauthenticated/stalled incoming sockets. |
+| `ZREL_TUNNEL_SERVER_HOST` | `""` | Server IPv4 address or DDNS hostname (Client role). |
+| `ZREL_TUNNEL_KEEPALIVE_MS` | `5000` | Application-level `PING` keepalive interval. |
+| `ZREL_TUNNEL_TIMEOUT_MS` | `15000` | Peer inactivity timeout before closing the tunnel socket. |
+| `ZREL_TUNNEL_RECONNECT_MS` | `3000` | Client reconnect backoff after failure or disconnect. |
+| `ZREL_TUNNEL_QUEUE_DEPTH` | `16` | Bounded TX/RX Zigbee frame queue depth (flushed on disconnect). |
+| `ZREL_TUNNEL_STATS_INTERVAL_SEC` | `30` | Periodic tunnel stats log interval (`0` disables). |
 
-Use one S3–C6 pair per site. On each pair, cross `TX` and `RX`, connect `GND` to `GND`, and use 3.3 V UART logic. Power each development board through its supported input. Pick UART GPIOs from the actual board pinouts and configure them in ESP-IDF. Keep each board's USB console available for flashing and logging. Use UART for the first version because Espressif's Zigbee gateway example already uses Spinel over UART. SPI can be evaluated later if measurements show a bottleneck.
+---
 
-Both routers need distinct Zigbee identities and should join the Sonoff's existing PAN on its existing channel. For initial testing, join both pairs within range of the Sonoff, then move the second pair out of radio range. That lets the first prototype focus on forwarding data between joined routers. Joining through the tunnel can be tested separately.
+## Notes
 
-## Firmware approach
+- **Wi-Fi regulatory domain:** [`wifi/main/zrel_wifi.c`](wifi/main/zrel_wifi.c) sets `esp_wifi_set_country_code("BR", true)` (including 2.4 GHz channels 12/13). Update this country code if operating in another regulatory domain.
+- **Secrets & generated config:** [`.gitignore`](.gitignore) excludes `*_secrets.h`, `sdkconfig`, `sdkconfig.old`, `build/`, and `managed_components/` so credentials and PSKs are never committed.
 
-Start from Espressif's `zigbee_gateway` example for the S3 and `ot_rcp` for the C6. Use versions of ESP-IDF and ESP Zigbee SDK that are compatible with each other. Record the versions and board pin assignments once the stock examples build and boot. Configure the S3 as a Zigbee router using network steering to join the existing PAN.
-
-**First technical question** · Can the Zigbee stack on the S3 exchange frames with a virtual peer through a maintainable hook? Inspect the Spinel host transport in the installed SDK, especially raw frame transmit, transmit completion, and receive indications. Prototype forwarding traffic addressed to the remote router and delivering tunneled frames to the peer's stack as received frames. Preserve the link metadata the stack expects. If the stock SDK exposes no suitable hook, document that result before choosing whether to adapt the radio transport or evaluate another stack.
-
-The C6 radio at each site handles MAC acknowledgments and retries for its local over-the-air hop. The Wi-Fi round trip must stay outside that timing path. The link between the two routers also needs to carry the traffic that lets them discover and maintain their neighbor relationship. Start with one device and confirm the route in both directions. Forward only traffic needed by the remote link, and prevent reflected frames and broadcast loops before expanding coverage.
-
-For bench testing, use a single persistent, bidirectional TCP connection on the LAN. Use explicit frame lengths and validate them on receipt. Track forwarded frames, dropped frames, and reconnects. Bound any queues and discard stale queued traffic on disconnect so commands cannot pile up and run after the link returns.
-
-For the phone hotspot, have the remote S3 initiate the connection over an authenticated private route or relay. If neither site has an inbound-reachable address, both S3s can initiate outbound TLS connections to the same relay. If using Tailscale, use a host or router that routes traffic for the S3. Treat the phone hotspot as Internet access. Verify the TCP path independently before sending Zigbee traffic over it.
-
-## Implementation milestones
-
-1. **Bring up one pair.** Flash the stock examples and confirm the S3 detects the C6 over UART. Configure router mode, join from within the Sonoff's range, and verify the router appears in Zigbee2MQTT. The tunnel is unnecessary for this step.
-2. **Verify the firmware hook.** With two working pairs on a bench LAN, trace transmit, completion, and receive events. Confirm each stack can receive a frame through the proposed virtual link and that the routers establish and maintain a neighbor relationship through it. Capture logs on both S3s.
-3. **Prove one existing pairing works across the LAN.** Use a mains-powered Zigbee device already paired to the Sonoff. Put the remote pair and device outside radio range of the coordinator and its other routers while keeping IP connectivity. Check that the device loses contact with Zigbee2MQTT when the tunnel is down. Bring the tunnel up, send an on/off command through the existing entity, and verify a device-originated state report crosses back. Repeat with the tunnel disabled and re-enabled to rule out an accidental radio path.
-4. **Test with the phone hotspot.** Repeat the bidirectional test at the remote site. Turn the hotspot off and back on, then verify fresh commands work and commands issued during the outage do not run later. Record round-trip command latency, reconnect time, and any route recovery issues.
-5. **Expand device coverage.** Check a battery-powered sensor, then a blind motor. Verify whether previously paired battery devices discover the new parent on their own or need a wake-up or rejoin. Test commissioning a new device through the tunnel after already-paired devices work reliably.
-
-The first usable milestone is one already-paired device responding at the remote site and reporting its state to the same Zigbee2MQTT entity after a hotspot reconnect, with devices at the main site still working.
+---
 
 ## References
 
-- [Espressif Zigbee gateway example](https://github.com/espressif/esp-zigbee-sdk/tree/main/examples/zigbee_gateway)
-- [ESP-IDF radio coprocessor example](https://github.com/espressif/esp-idf/tree/master/examples/openthread/ot_rcp)
-- [Spinel raw radio interface](https://software-dl.ti.com/simplelink/esd/simplelink_cc13xx_cc26xx_sdk/6.20.00.29/exports/docs/thread/doxygen/openthread/html/spinel_8h.html)
-- [Silicon Labs Zigbee fundamentals and MAC acknowledgments](https://docs.silabs.com/zigbee/latest/zigbee-fundamentals/01-overview)
-- [SMLIGHT ZREL topology](https://smlight.tech/products/zrel)
-- [Tailscale site-to-site networking](https://tailscale.com/docs/features/site-to-site)
+- [Espressif Zigbee Gateway Example](https://github.com/espressif/esp-zigbee-sdk/tree/main/examples/zigbee_gateway)
+- [ESP-IDF OpenThread RCP Example (`ot_rcp`)](https://github.com/espressif/esp-idf/tree/master/examples/openthread/ot_rcp)
+- [Spinel Raw Radio Interface](https://software-dl.ti.com/simplelink/esd/simplelink_cc13xx_cc26xx_sdk/6.20.00.29/exports/docs/thread/doxygen/openthread/html/spinel_8h.html)
+- [Silicon Labs Zigbee Fundamentals and MAC Acknowledgments](https://docs.silabs.com/zigbee/latest/zigbee-fundamentals/01-overview)
+- [SMLIGHT ZREL Topology](https://smlight.tech/products/zrel)
