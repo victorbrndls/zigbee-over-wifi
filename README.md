@@ -67,17 +67,24 @@ Keep USB cables/power separate from the UART1 wires so each board retains its `U
 
 ```text
 zrel-esp/
-├── wifi/                        # ESP32-S3 firmware (Zigbee Router + Spinel hook + TLS-PSK tunnel)
+├── wifi/                        # ESP32-S3 firmware (Zigbee Router + Spinel hook + TLS-PSK tunnel + OTA)
 │   ├── main/
 │   │   ├── zrel_wifi.c          # Wi-Fi STA setup, reconnects, eventfd, task startup
 │   │   ├── zigbee_router.c      # ESP-Zigbee Router stack & neighbor/route logging
 │   │   ├── radio_hook.c         # -Wl,--wrap Spinel tap, virtual unicast/broadcast forwarding
-│   │   ├── tunnel.c             # TLS-PSK TCP server/client, binary framing, keepalives
+│   │   ├── tunnel.c             # TLS-PSK TCP server/client, framing, keepalives, OTA relay
+│   │   ├── ota.c                # A/B OTA flash writer & embedded role descriptor validation
+│   │   ├── ota_http.c           # Site A LAN HTTP OTA server (/ota/status, /ota/local, /ota/remote)
 │   │   ├── status_led.c         # RMT WS2812B status LED driver
 │   │   ├── wifi_secrets.h.example
 │   │   └── Kconfig.projbuild
-│   ├── partitions.csv           # 2 MB factory app + zb_storage (16K) + zb_fct (4K)
-│   └── sdkconfig.defaults
+│   ├── tools/
+│   │   ├── idf.ps1              # Invoke ESP-IDF idf.py without shell activation
+│   │   └── idf-role.ps1         # Build/flash isolated build-server/ and build-client/ trees
+│   ├── partitions.csv           # otadata + ota_0 (3M) + ota_1 (3M) + pinned zb_storage/zb_fct
+│   ├── sdkconfig.defaults
+│   ├── sdkconfig.defaults.server
+│   └── sdkconfig.defaults.client
 └── zigbee/                      # ESP32-C6 firmware (OpenThread 802.15.4 UART Spinel RCP)
     ├── main/
     │   ├── zrel_zigbee_rcp.c    # RCP initialization & mainloop
@@ -132,39 +139,47 @@ Copy [`wifi/main/wifi_secrets.h.example`](wifi/main/wifi_secrets.h.example) to `
  */
 #define ZREL_TUNNEL_PSK_ID "zrel-v1"
 #define ZREL_TUNNEL_PSK "replace-with-64-hex-chars"
+
+/* Optional overrides so idf-role.ps1 overlay builds need no menuconfig */
+// #define ZREL_TUNNEL_SERVER_HOST "your-ddns-or-wan-ip"
+// #define ZREL_TUNNEL_SERVER_PORT 54321
+// #define ZREL_TUNNEL_CLIENT_PORT 54321
 ```
 
-### 3. Build & Flash Site A ESP32-S3 (TCP Server)
+### 3. Build & Flash Both ESP32-S3 Roles (One-Time USB Flash)
 
-```bash
+You can build and flash both roles into separate `build-server/` and `build-client/` directories using `wifi/tools/idf-role.ps1` without re-running `menuconfig` or overwriting each other's `sdkconfig`:
+
+```powershell
 cd wifi
-idf.py set-target esp32s3
-idf.py menuconfig
+.\tools\idf-role.ps1 server build
+.\tools\idf-role.ps1 client build
+
+# Flash Site A (TCP Server) and Site B (TCP Client) over USB once for the OTA partition table:
+.\tools\idf-role.ps1 server -p COM_A flash monitor
+.\tools\idf-role.ps1 client -p COM_B flash monitor
 ```
 
-In `menuconfig`:
-1. Under **ZREL Wi-Fi Configuration**, adjust `ZREL_STATUS_LED_GPIO` if your board's RGB LED is on `GPIO38` instead of `GPIO48`.
-2. Under **ZREL TCP Tunnel**:
-   - Set **Tunnel role** → **TCP Server**.
-   - Confirm **Tunnel TCP port** (default `54321`) and **Encrypt and mutually authenticate tunnel with TLS-PSK** (`y`).
-3. Save and flash:
+Alternatively, with an active ESP-IDF shell (`menuconfig`), pass `-B build-server -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.server" -DSDKCONFIG=build-server/sdkconfig` (or `client`).
+
+---
+
+## OTA Firmware Updates (ESP32-S3)
+
+Both S3s use two `3 MB` OTA slots (`ota_0` / `ota_1` in [`wifi/partitions.csv`](wifi/partitions.csv)) with `zb_storage` and `zb_fct` pinned at fixed offsets (`0x620000` / `0x624000`) so Zigbee pairings survive all updates. Site A runs an unauthenticated LAN HTTP server (`CONFIG_ZREL_OTA_HTTP_PORT`, default `8080`; **do not port-forward this port on your router**) and relays Site B updates over the existing TLS-PSK tunnel—working even when Site B is behind CGNAT or a phone hotspot without needing Site B's IP.
+
+Every `zrel_wifi.bin` embeds its compiled role (`server` vs. `client`), so `/ota/local` and `/ota/remote` reject mismatched binaries before erasing flash.
 
 ```bash
-idf.py build flash monitor
-```
+# 1. Check current slots, firmware versions, and Site B tunnel/FW status:
+curl http://<site-a-lan-ip>:8080/ota/status
 
-### 4. Build & Flash Site B ESP32-S3 (TCP Client)
+# 2. Update Site B (remote) first through the TLS-PSK tunnel:
+curl -X POST --data-binary @wifi/build-client/zrel_wifi.bin http://<site-a-lan-ip>:8080/ota/remote
 
-With the same `wifi/main/wifi_secrets.h` (matching `ZREL_TUNNEL_PSK_ID` and `ZREL_TUNNEL_PSK`), reconfigure `menuconfig` for the remote board:
-
-1. Under **ZREL TCP Tunnel**:
-   - Set **Tunnel role** → **TCP Client**.
-   - Set **Tunnel server IPv4 address or hostname** (`CONFIG_ZREL_TUNNEL_SERVER_HOST`) to Site A's LAN IP (for bench tests) or your DDNS hostname / public IP (for WAN/hotspot deployment).
-   - Set **Tunnel TCP port** (`CONFIG_ZREL_TUNNEL_PORT`) to the server's internal port (LAN) or your router's forwarded external TCP port (WAN).
-2. Save and flash:
-
-```bash
-idf.py build flash monitor
+# 3. Verify Site B reconnected on the new slot, then update Site A (local):
+curl http://<site-a-lan-ip>:8080/ota/status
+curl -X POST --data-binary @wifi/build-server/zrel_wifi.bin http://<site-a-lan-ip>:8080/ota/local
 ```
 
 ---
@@ -232,6 +247,8 @@ The onboard WS2812B LED reflects 802.15.4 RCP and Spinel host state:
 | `ZREL_TUNNEL_RECONNECT_MAX_MS` | `15000` | Client maximum reconnect backoff cap. |
 | `ZREL_TUNNEL_QUEUE_DEPTH` | `16` | Bounded TX/RX Zigbee frame queue depth (flushed on disconnect). |
 | `ZREL_TUNNEL_STATS_INTERVAL_SEC` | `30` | Periodic tunnel stats log interval (`0` disables). |
+| `ZREL_OTA_HTTP_SERVER` | `y` | Enable Site A LAN HTTP OTA server (`GET /ota/status`, `POST /ota/local`, `POST /ota/remote`). |
+| `ZREL_OTA_HTTP_PORT` | `8080` | LAN HTTP OTA server port on Site A (do not port-forward on WAN). |
 
 ### Zigbee RCP (`zigbee/` `menuconfig`)
 

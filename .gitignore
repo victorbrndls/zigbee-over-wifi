@@ -1,5 +1,6 @@
 # ESP-IDF build and generated files
 build/
+build-*/
 managed_components/
 backups/
 sdkconfig

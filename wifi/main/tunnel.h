@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "esp_err.h"
@@ -9,7 +10,8 @@
 extern "C" {
 #endif
 
-#define TUNNEL_MAX_PSDU_LEN 127U
+#define TUNNEL_MAX_PSDU_LEN  127U
+#define TUNNEL_OTA_CHUNK_MAX 1024U
 
 typedef struct {
     uint8_t channel;
@@ -29,6 +31,27 @@ typedef struct {
     bool short_addr_set;
     bool ext_addr_set;
 } tunnel_peer_identity_t;
+
+typedef struct {
+    bool received;
+    uint8_t role;
+    bool ota_capable;
+    char partition[17];
+    char version[33];
+    char elf_sha256[17];
+} tunnel_peer_fw_info_t;
+
+typedef enum {
+    TUNNEL_OTA_OK = 0,
+    TUNNEL_OTA_ERR_BUSY = 1,
+    TUNNEL_OTA_ERR_ROLE_MISMATCH = 2,
+    TUNNEL_OTA_ERR_TOO_LARGE = 3,
+    TUNNEL_OTA_ERR_INVALID_IMAGE = 4,
+    TUNNEL_OTA_ERR_OFFSET = 5,
+    TUNNEL_OTA_ERR_FLASH = 6,
+    TUNNEL_OTA_ERR_DISCONNECTED = 7,
+    TUNNEL_OTA_ERR_TIMEOUT = 8,
+} tunnel_ota_status_t;
 
 typedef struct {
     uint32_t tx_frames;
@@ -80,6 +103,11 @@ bool tunnel_get_peer_identity(tunnel_peer_identity_t *out_peer);
 bool tunnel_get_last_peer_identity(tunnel_peer_identity_t *out_peer);
 
 /**
+ * @brief Copy the peer's firmware metadata snapshot (received after connection).
+ */
+bool tunnel_get_peer_fw_info(tunnel_peer_fw_info_t *out_info);
+
+/**
  * @brief Copy the cumulative tunnel frame, drop, keepalive, and reconnect counters.
  */
 void tunnel_get_stats(tunnel_stats_t *out_stats);
@@ -101,6 +129,36 @@ bool tunnel_dequeue_rx_frame(tunnel_zigbee_frame_t *out_frame);
  * @brief Register an optional callback invoked when a tunneled Zigbee RX frame arrives.
  */
 void tunnel_register_rx_callback(tunnel_rx_notify_cb_t cb, void *ctx);
+
+/**
+ * @brief Return a short human-readable string for a tunnel OTA status code.
+ */
+const char *tunnel_ota_status_to_str(tunnel_ota_status_t status);
+
+/**
+ * @brief Initiate a remote OTA update on the connected peer (Server role only).
+ */
+esp_err_t tunnel_ota_begin(uint32_t total_size, uint8_t target_role,
+                           uint16_t *out_session_id,
+                           tunnel_ota_status_t *out_status, int32_t *out_peer_err);
+
+/**
+ * @brief Stream a firmware chunk (1..TUNNEL_OTA_CHUNK_MAX bytes) to the peer (Server role only).
+ */
+esp_err_t tunnel_ota_write_chunk(uint16_t session_id, uint32_t offset,
+                                 const uint8_t *data, size_t len, bool ack_req,
+                                 tunnel_ota_status_t *out_status, int32_t *out_peer_err);
+
+/**
+ * @brief Finalize a remote OTA update on the peer and wait for OTA_END ACK (Server role only).
+ */
+esp_err_t tunnel_ota_end(uint16_t session_id, uint32_t total_size,
+                         tunnel_ota_status_t *out_status, int32_t *out_peer_err);
+
+/**
+ * @brief Send a best-effort OTA_ABORT for an in-flight remote OTA session (Server role only).
+ */
+void tunnel_ota_abort(uint16_t session_id);
 
 #ifdef __cplusplus
 }

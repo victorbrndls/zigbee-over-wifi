@@ -174,3 +174,25 @@ menu "ZREL TCP Tunnel"
             Interval in seconds for logging tunnel status and counters (0 disables).
 
 endmenu
+
+menu "ZREL OTA Updates"
+
+    config ZREL_OTA_HTTP_SERVER
+        bool "Enable LAN HTTP OTA server (Site A)"
+        default y
+        depends on ZREL_TUNNEL_ROLE_SERVER
+        help
+            Starts an unauthenticated LAN HTTP server on Site A exposing
+            GET /ota/status, POST /ota/local, and POST /ota/remote (which
+            relays Site B firmware updates over the TLS-PSK tunnel).
+
+    config ZREL_OTA_HTTP_PORT
+        int "LAN HTTP OTA server TCP port"
+        range 80 65535
+        default 8080
+        depends on ZREL_OTA_HTTP_SERVER
+        help
+            TCP port for the Site A LAN HTTP OTA server. Do not port-forward
+            this port on your WAN router.
+
+endmenu

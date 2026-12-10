@@ -10,6 +10,8 @@
 #include "esp_vfs_eventfd.h"
 #include "esp_wifi.h"
 #include "nvs_flash.h"
+#include "ota.h"
+#include "ota_http.h"
 #include "sdkconfig.h"
 #include "status_led.h"
 #include "tunnel.h"
@@ -76,6 +78,10 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
                  IP2STR(&event->ip_info.ip),
                  IP2STR(&event->ip_info.netmask),
                  IP2STR(&event->ip_info.gw));
+#if CONFIG_ZREL_TUNNEL_ROLE_SERVER && CONFIG_ZREL_OTA_HTTP_SERVER
+        ESP_LOGI(TAG, "OTA HTTP server ready: http://" IPSTR ":%d/ota/status",
+                 IP2STR(&event->ip_info.ip), CONFIG_ZREL_OTA_HTTP_PORT);
+#endif
         status_led_set_state(STATUS_LED_CONNECTED);
         tunnel_set_network_up(true);
     } else if (base == IP_EVENT && id == IP_EVENT_STA_LOST_IP) {
@@ -126,6 +132,7 @@ void app_main(void)
         err = nvs_flash_init();
     }
     ESP_ERROR_CHECK(err);
+    ESP_ERROR_CHECK(ota_init());
     ESP_ERROR_CHECK(status_led_init(CONFIG_ZREL_STATUS_LED_GPIO));
     status_led_set_state(STATUS_LED_CONNECTING);
 
@@ -181,4 +188,5 @@ void app_main(void)
 
     ESP_ERROR_CHECK(zigbee_router_start());
     ESP_ERROR_CHECK(tunnel_start());
+    ESP_ERROR_CHECK(ota_http_start());
 }
