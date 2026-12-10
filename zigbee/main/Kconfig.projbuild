@@ -28,4 +28,28 @@ menu "ZREL Zigbee RCP"
         help
             Baud rate for Spinel over UART (must match the ESP32-S3 host).
 
+    config ZREL_RCP_STATUS_LED_GPIO
+        int "Onboard WS2812 RGB LED GPIO"
+        range -1 30
+        default 8
+        help
+            GPIO connected to the onboard WS2812/SK6812 RGB status LED
+            (GPIO 8 on ESP32-C6-DevKitC-1, DevKitM-1, SuperMini, and Waveshare C6-Zero).
+            Set to -1 to disable the status LED.
+
+    config ZREL_RCP_STATUS_LED_ACTIVITY_FLASH
+        bool "Flash LED on 802.15.4 RF activity while joined"
+        default y
+        depends on ZREL_RCP_STATUS_LED_GPIO >= 0
+        help
+            Briefly flash cyan on 802.15.4 TX/RX frames while joined to a Zigbee PAN.
+
+    config ZREL_RCP_HOST_TIMEOUT_SEC
+        int "Host Spinel inactivity timeout (seconds, 0=off)"
+        range 0 600
+        default 60
+        help
+            Seconds without a validated Spinel host radio command before flagging
+            an Error (Host Lost) state after the host has been seen. Set to 0 to disable.
+
 endmenu

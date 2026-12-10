@@ -51,7 +51,7 @@ You need **two ESP32-S3 boards** (16 MB flash, e.g., ESP32-S3-N16R8 / DevKitC-1)
 | Board | Firmware | Flash | UART1 (Spinel Link) | Console / Flashing | Notes |
 | --- | --- | --- | --- | --- | --- |
 | **ESP32-S3** | `wifi/` | 16 MB | `TX = GPIO17`, `RX = GPIO18`, `460800` baud | `UART0` / USB | Onboard WS2812 RGB LED on `GPIO48` (`GPIO38` on DevKitC-1 v1.1). |
-| **ESP32-C6** | `zigbee/` | — | `RX = GPIO4`, `TX = GPIO5`, `460800` baud | `UART0` / USB | Wi-Fi/BLE coexistence disabled (`CONFIG_ESP_COEX_SW_COEXIST_ENABLE=n`). |
+| **ESP32-C6** | `zigbee/` | — | `RX = GPIO4`, `TX = GPIO5`, `460800` baud | `UART0` / USB | Onboard WS2812 RGB LED on `GPIO8` (`ZREL_RCP_STATUS_LED_GPIO`); Wi-Fi/BLE coexistence disabled (`CONFIG_ESP_COEX_SW_COEXIST_ENABLE=n`). |
 
 **Crossed UART1 wiring for each S3–C6 pair (3.3 V logic):**
 
@@ -82,6 +82,8 @@ zrel-esp/
     ├── main/
     │   ├── zrel_zigbee_rcp.c    # RCP initialization & mainloop
     │   ├── zrel_zigbee_rcp.h
+    │   ├── rcp_status.c         # Non-blocking otPlatRadio wrap status monitor
+    │   ├── status_led.c         # RMT WS2812B status LED driver
     │   └── Kconfig.projbuild
     └── sdkconfig.defaults
 ```
@@ -179,9 +181,11 @@ idf.py build flash monitor
 
 ---
 
-## Status LED (ESP32-S3)
+## Status LEDs
 
-The onboard WS2812B LED (`wifi/main/status_led.c`) reflects Wi-Fi state:
+### ESP32-S3 (`wifi/main/status_led.c`)
+
+The onboard WS2812B LED reflects Wi-Fi state:
 
 | Pattern | Meaning |
 | --- | --- |
@@ -189,6 +193,19 @@ The onboard WS2812B LED (`wifi/main/status_led.c`) reflects Wi-Fi state:
 | Steady green | Connected to Wi-Fi (IPv4 acquired) |
 | Steady red | Disconnected or IP lost (retrying every `CONFIG_ZREL_WIFI_RETRY_INTERVAL_SEC`, default `12 s`) |
 | Off | Idle / uninitialized |
+
+### ESP32-C6 (`zigbee/main/status_led.c` & `zigbee/main/rcp_status.c`)
+
+The onboard WS2812B LED reflects 802.15.4 RCP and Spinel host state:
+
+| Pattern | Meaning |
+| --- | --- |
+| Blinking amber (`500 ms`) | RCP ready, waiting for the ESP32-S3 host over `UART1` Spinel |
+| Blinking blue (`300 ms`) | ESP32-S3 host linked; scanning / steering for a Zigbee PAN (not yet joined) |
+| Steady green | Host linked and joined to a Zigbee PAN (valid PAN ID & short address) |
+| Brief cyan flash (`50 ms` on green) | 802.15.4 RF TX/RX frame activity while joined (`ZREL_RCP_STATUS_LED_ACTIVITY_FLASH`) |
+| Steady red | RCP/radio init or mainloop fault, radio disabled, or host silent > `ZREL_RCP_HOST_TIMEOUT_SEC` (`60 s`) |
+| Off | Uninitialized or disabled (`ZREL_RCP_STATUS_LED_GPIO = -1`) |
 
 ---
 
@@ -214,6 +231,17 @@ The onboard WS2812B LED (`wifi/main/status_led.c`) reflects Wi-Fi state:
 | `ZREL_TUNNEL_RECONNECT_MS` | `3000` | Client reconnect backoff after failure or disconnect. |
 | `ZREL_TUNNEL_QUEUE_DEPTH` | `16` | Bounded TX/RX Zigbee frame queue depth (flushed on disconnect). |
 | `ZREL_TUNNEL_STATS_INTERVAL_SEC` | `30` | Periodic tunnel stats log interval (`0` disables). |
+
+### Zigbee RCP (`zigbee/` `menuconfig`)
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `ZREL_RCP_UART_PORT` | `1` | Spinel UART peripheral (`UART1`, keeping `UART0` for USB console). |
+| `ZREL_RCP_UART_RX_PIN` / `TX_PIN` | `4` / `5` | C6 GPIOs wired to S3 TX (`GPIO17`) and RX (`GPIO18`). |
+| `ZREL_RCP_UART_BAUD_RATE` | `460800` | Spinel UART baud rate (must match `wifi/`). |
+| `ZREL_RCP_STATUS_LED_GPIO` | `8` | Onboard WS2812/SK6812 RGB LED GPIO (`-1` disables). |
+| `ZREL_RCP_STATUS_LED_ACTIVITY_FLASH` | `y` | Briefly flash cyan on 802.15.4 RF TX/RX frames while joined. |
+| `ZREL_RCP_HOST_TIMEOUT_SEC` | `60` | Seconds of Spinel host silence before flagging Error (`0` disables). |
 
 ---
 

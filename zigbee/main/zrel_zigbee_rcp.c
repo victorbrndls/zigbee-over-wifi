@@ -6,7 +6,9 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "nvs_flash.h"
+#include "rcp_status.h"
 #include "sdkconfig.h"
+#include "status_led.h"
 #include "zrel_zigbee_rcp.h"
 
 #if !SOC_IEEE802154_SUPPORTED
@@ -26,16 +28,34 @@ static void rcp_task(void *arg)
         .port_config = ZREL_RCP_PORT_CONFIG(),
     };
 
-    ESP_ERROR_CHECK(esp_openthread_init(&config));
+    esp_err_t err = esp_openthread_init(&config);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_openthread_init failed: %s", esp_err_to_name(err));
+        rcp_status_set_fatal_error("esp_openthread_init failed");
+        esp_vfs_eventfd_unregister();
+        vTaskDelete(NULL);
+        return;
+    }
+
     otAppNcpInit(esp_openthread_get_instance());
 
-    ESP_LOGI(TAG, "802.15.4 RCP running on UART%d (RX=GPIO%d, TX=GPIO%d, %d baud)",
+    esp_err_t status_err = rcp_status_start();
+    if (status_err != ESP_OK) {
+        ESP_LOGW(TAG, "RCP status monitor failed to start: %s", esp_err_to_name(status_err));
+    }
+
+    ESP_LOGI(TAG, "802.15.4 RCP running on UART%d (RX=GPIO%d, TX=GPIO%d, %d baud, LED=GPIO%d)",
              CONFIG_ZREL_RCP_UART_PORT,
              CONFIG_ZREL_RCP_UART_RX_PIN,
              CONFIG_ZREL_RCP_UART_TX_PIN,
-             CONFIG_ZREL_RCP_UART_BAUD_RATE);
+             CONFIG_ZREL_RCP_UART_BAUD_RATE,
+             CONFIG_ZREL_RCP_STATUS_LED_GPIO);
 
-    esp_openthread_launch_mainloop();
+    err = esp_openthread_launch_mainloop();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_openthread_launch_mainloop failed: %s", esp_err_to_name(err));
+        rcp_status_set_fatal_error("esp_openthread_launch_mainloop failed");
+    }
 
     esp_vfs_eventfd_unregister();
     vTaskDelete(NULL);
@@ -50,6 +70,12 @@ void app_main(void)
     }
     ESP_ERROR_CHECK(err);
 
+    esp_err_t led_err = status_led_init(CONFIG_ZREL_RCP_STATUS_LED_GPIO);
+    if (led_err != ESP_OK) {
+        ESP_LOGW(TAG, "Status LED init failed on GPIO %d: %s",
+                 CONFIG_ZREL_RCP_STATUS_LED_GPIO, esp_err_to_name(led_err));
+    }
+
     ESP_ERROR_CHECK(esp_event_loop_create_default());
 
     esp_vfs_eventfd_config_t eventfd_config = {
@@ -58,5 +84,7 @@ void app_main(void)
     ESP_ERROR_CHECK(esp_vfs_eventfd_register(&eventfd_config));
 
     BaseType_t result = xTaskCreate(rcp_task, "zrel_rcp", 4096, NULL, 5, NULL);
-    ESP_ERROR_CHECK(result == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+    if (result != pdPASS) {
+        rcp_status_set_fatal_error("failed to create rcp_task");
+    }
 }
