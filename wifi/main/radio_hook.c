@@ -20,9 +20,10 @@
 #include "sdkconfig.h"
 #include "tunnel.h"
 
-#define BCAST_DEDUP_SIZE      16U
-#define BCAST_DEDUP_WINDOW_US 500000LL
-#define VRX_MAX_BATCH         8
+#define BCAST_DEDUP_SIZE        64U
+#define BCAST_DEDUP_WINDOW_US   500000LL
+#define VRX_MAX_BATCH           8
+#define TX_IN_FLIGHT_TIMEOUT_US 2000000LL
 
 static const char *TAG = "zrel_radio_hook";
 
@@ -44,6 +45,7 @@ static esp_radio_spinel_callbacks_t s_real_callbacks[ESP_RADIO_SPINEL_MAX];
 static portMUX_TYPE s_state_lock = portMUX_INITIALIZER_UNLOCKED;
 static radio_hook_local_state_t s_state;
 static bool s_tx_in_flight;
+static int64_t s_tx_start_us;
 static uint8_t s_tx_channel;
 static bool s_deferred_rx;
 static uint8_t s_deferred_rx_channel;
@@ -388,7 +390,7 @@ static void hook_receive_done(const uint8_t *frame, esp_ieee802154_frame_info_t 
             hdr.dst_mode == 2 && hdr.dst_short == 0xFFFFU &&
             is_dup_broadcast_and_record(&hdr, frame[0], esp_timer_get_time())) {
             portENTER_CRITICAL(&s_state_lock);
-            s_state.vrx_dropped++;
+            s_state.rx_bcast_dedup++;
             portEXIT_CRITICAL(&s_state_lock);
             return;
         }
@@ -428,6 +430,7 @@ static void flush_deferred_rx(void)
 
     portENTER_CRITICAL(&s_state_lock);
     s_tx_in_flight = false;
+    s_tx_start_us = 0;
     deferred = s_deferred_rx;
     s_deferred_rx = false;
     deferred_ch = s_deferred_rx_channel;
@@ -459,6 +462,55 @@ static void flush_deferred_rx(void)
     }
 
     if (wake_rx) {
+        wake_zigbee_mainloop();
+    }
+}
+
+static void check_tx_in_flight_timeout(int64_t now_us, bool restore_deferred_rx)
+{
+    bool expired = false;
+    int64_t elapsed_ms = 0;
+    uint8_t tx_ch = 0;
+    bool deferred = false;
+    uint8_t deferred_ch = 0;
+    bool wake_rx = false;
+
+    portENTER_CRITICAL(&s_state_lock);
+    if (s_tx_in_flight && (now_us - s_tx_start_us) >= TX_IN_FLIGHT_TIMEOUT_US) {
+        expired = true;
+        elapsed_ms = (now_us - s_tx_start_us) / 1000LL;
+        tx_ch = s_tx_channel;
+        deferred = s_deferred_rx;
+        deferred_ch = s_deferred_rx_channel;
+        wake_rx = s_rx_deferred_by_tx;
+        s_tx_in_flight = false;
+        s_tx_start_us = 0;
+        s_deferred_rx = false;
+        s_rx_deferred_by_tx = false;
+    }
+    portEXIT_CRITICAL(&s_state_lock);
+
+    if (!expired) {
+        return;
+    }
+
+    ESP_LOGW(TAG, "TX in-flight safety timeout after %" PRId64 " ms (ch=%u); force-clearing",
+             elapsed_ms, tx_ch);
+
+    if (restore_deferred_rx && deferred) {
+        esp_err_t err = __real_esp_radio_spinel_receive(deferred_ch, ESP_RADIO_SPINEL_ZIGBEE);
+        if (err == ESP_OK) {
+            portENTER_CRITICAL(&s_state_lock);
+            if (s_state.channel != deferred_ch) {
+                s_state.channel = deferred_ch;
+                s_state.identity_seq++;
+            }
+            portEXIT_CRITICAL(&s_state_lock);
+        }
+        ESP_LOGI(TAG, "RX_LISTEN(timeout-recovery) ch=%u -> %s", deferred_ch, esp_err_to_name(err));
+    }
+
+    if (!restore_deferred_rx && wake_rx) {
         wake_zigbee_mainloop();
     }
 }
@@ -520,6 +572,7 @@ void radio_hook_init(void)
     portENTER_CRITICAL(&s_state_lock);
     memset(&s_state, 0, sizeof(s_state));
     s_tx_in_flight = false;
+    s_tx_start_us = 0;
     s_tx_channel = 0;
     s_deferred_rx = false;
     s_deferred_rx_channel = 0;
@@ -646,6 +699,8 @@ esp_err_t __wrap_esp_radio_spinel_set_extended_address(uint8_t *ext_address, esp
 esp_err_t __wrap_esp_radio_spinel_receive(uint8_t channel, esp_radio_spinel_idx_t idx)
 {
     if (idx == ESP_RADIO_SPINEL_ZIGBEE) {
+        check_tx_in_flight_timeout(esp_timer_get_time(), false);
+
         bool tx_busy = false;
         uint8_t tx_ch = 0;
 
@@ -795,12 +850,14 @@ esp_err_t __wrap_esp_radio_spinel_transmit(uint8_t *frame, uint8_t channel, bool
             }
         }
 
+        int64_t tx_now_us = esp_timer_get_time();
         portENTER_CRITICAL(&s_state_lock);
         s_state.tx_count++;
         if (mirrored && mirror_err == ESP_OK) {
             s_state.tx_bcast_mirrored++;
         }
         s_tx_in_flight = true;
+        s_tx_start_us = tx_now_us;
         s_tx_channel = channel;
         s_deferred_rx = false;
         portEXIT_CRITICAL(&s_state_lock);
@@ -822,6 +879,7 @@ esp_err_t __wrap_esp_radio_spinel_transmit(uint8_t *frame, uint8_t channel, bool
     if (idx == ESP_RADIO_SPINEL_ZIGBEE && err != ESP_OK) {
         portENTER_CRITICAL(&s_state_lock);
         s_tx_in_flight = false;
+        s_tx_start_us = 0;
         s_deferred_rx = false;
         portEXIT_CRITICAL(&s_state_lock);
         ESP_LOGW(TAG, "TX submit failed (ch=%u): %s", channel, esp_err_to_name(err));
@@ -1011,18 +1069,37 @@ void __wrap_esp_radio_spinel_radio_update(esp_radio_spinel_mainloop_context_t *m
                                           esp_radio_spinel_idx_t idx)
 {
     __real_esp_radio_spinel_radio_update(mainloop_context, idx);
-    if (idx == ESP_RADIO_SPINEL_ZIGBEE && mainloop_context && s_zb_wake_fd >= 0) {
-        FD_SET(s_zb_wake_fd, &mainloop_context->read_fds);
-        if (s_zb_wake_fd > mainloop_context->max_fd) {
-            mainloop_context->max_fd = s_zb_wake_fd;
+    if (idx == ESP_RADIO_SPINEL_ZIGBEE && mainloop_context) {
+        if (s_zb_wake_fd >= 0) {
+            FD_SET(s_zb_wake_fd, &mainloop_context->read_fds);
+            if (s_zb_wake_fd > mainloop_context->max_fd) {
+                mainloop_context->max_fd = s_zb_wake_fd;
+            }
         }
         bool pending = false;
+        bool tx_in_flight = false;
+        int64_t tx_start_us = 0;
         portENTER_CRITICAL(&s_state_lock);
         pending = s_vtx_pending;
+        tx_in_flight = s_tx_in_flight;
+        tx_start_us = s_tx_start_us;
         portEXIT_CRITICAL(&s_state_lock);
         if (pending) {
             mainloop_context->timeout.tv_sec = 0;
             mainloop_context->timeout.tv_usec = 0;
+        } else if (tx_in_flight) {
+            int64_t now_us = esp_timer_get_time();
+            int64_t deadline_us = tx_start_us + TX_IN_FLIGHT_TIMEOUT_US;
+            int64_t rem_us = (deadline_us > now_us) ? (deadline_us - now_us) : 0;
+            time_t rem_sec = (time_t)(rem_us / 1000000LL);
+            suseconds_t rem_usec = (suseconds_t)(rem_us % 1000000LL);
+            if (mainloop_context->timeout.tv_sec < 0 ||
+                mainloop_context->timeout.tv_sec > rem_sec ||
+                (mainloop_context->timeout.tv_sec == rem_sec &&
+                 mainloop_context->timeout.tv_usec > rem_usec)) {
+                mainloop_context->timeout.tv_sec = rem_sec;
+                mainloop_context->timeout.tv_usec = rem_usec;
+            }
         }
     }
 }
@@ -1036,6 +1113,7 @@ void __wrap_esp_radio_spinel_radio_process(esp_radio_spinel_mainloop_context_t *
             FD_ISSET(s_zb_wake_fd, &mainloop_context->read_fds)) {
             drain_zb_wake_fd();
         }
+        check_tx_in_flight_timeout(esp_timer_get_time(), true);
         deliver_pending_virtual_tx();
         drain_tunneled_rx();
     }

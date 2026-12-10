@@ -18,6 +18,7 @@
 
 #include "esp_check.h"
 #include "esp_log.h"
+#include "esp_random.h"
 #include "esp_timer.h"
 #include "esp_vfs_eventfd.h"
 #include "freertos/FreeRTOS.h"
@@ -108,6 +109,8 @@ typedef struct {
     mbedtls_ssl_context ssl;
     bool tls_want_read;
     bool tls_want_write;
+    bool tls_read_wants_write;
+    bool tls_write_wants_read;
     int64_t handshake_start_us;
 #endif
 } tunnel_conn_t;
@@ -154,6 +157,9 @@ typedef struct {
     int64_t last_ping_tx_us;
     int64_t connect_start_us;
     int64_t next_connect_us;
+#if CONFIG_ZREL_TUNNEL_ROLE_CLIENT
+    uint32_t reconnect_backoff_ms;
+#endif
     int64_t last_stats_us;
     bool ever_connected;
     bool empty_host_warned;
@@ -498,6 +504,8 @@ static tunnel_conn_t *conn_create(tunnel_ctx_t *ctx, int fd, const char *ip_str,
     mbedtls_ssl_set_bio(&conn->ssl, &conn->fd, tls_bio_send, tls_bio_recv, NULL);
     conn->tls_want_read = true;
     conn->tls_want_write = false;
+    conn->tls_read_wants_write = false;
+    conn->tls_write_wants_read = false;
     conn->handshake_start_us = now_us;
 #else
     (void)ctx;
@@ -513,22 +521,27 @@ static int conn_read(tunnel_conn_t *conn, uint8_t *buf, size_t len)
 #if CONFIG_ZREL_TUNNEL_TLS_PSK
     int rc = mbedtls_ssl_read(&conn->ssl, buf, len);
     if (rc > 0) {
+        conn->tls_read_wants_write = false;
         return rc;
     }
     if (rc == 0 || rc == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) {
+        conn->tls_read_wants_write = false;
         return 0;
     }
     if (rc == MBEDTLS_ERR_SSL_WANT_READ) {
         conn->tls_want_read = true;
+        conn->tls_read_wants_write = false;
         return -2;
     }
     if (rc == MBEDTLS_ERR_SSL_WANT_WRITE) {
-        conn->tls_want_write = true;
+        conn->tls_read_wants_write = true;
         return -2;
     }
     if (rc == MBEDTLS_ERR_SSL_CONN_EOF) {
+        conn->tls_read_wants_write = false;
         return 0;
     }
+    conn->tls_read_wants_write = false;
     log_tls_err("TLS read error", conn->ip, conn->port, rc);
     return -1;
 #else
@@ -554,19 +567,27 @@ static int conn_write(tunnel_conn_t *conn, const uint8_t *buf, size_t len)
     int rc = mbedtls_ssl_write(&conn->ssl, buf, len);
     if (rc > 0) {
         conn->tls_want_write = false;
+        conn->tls_write_wants_read = false;
         return rc;
     }
     if (rc == 0) {
+        conn->tls_want_write = true;
+        conn->tls_write_wants_read = false;
         return -2;
     }
     if (rc == MBEDTLS_ERR_SSL_WANT_READ) {
         conn->tls_want_read = true;
+        conn->tls_want_write = false;
+        conn->tls_write_wants_read = true;
         return -2;
     }
     if (rc == MBEDTLS_ERR_SSL_WANT_WRITE) {
         conn->tls_want_write = true;
+        conn->tls_write_wants_read = false;
         return -2;
     }
+    conn->tls_want_write = false;
+    conn->tls_write_wants_read = false;
     log_tls_err("TLS write error", conn->ip, conn->port, rc);
     return -1;
 #else
@@ -588,7 +609,27 @@ static int conn_write(tunnel_conn_t *conn, const uint8_t *buf, size_t len)
 static bool conn_wants_write(const tunnel_conn_t *conn)
 {
 #if CONFIG_ZREL_TUNNEL_TLS_PSK
-    return conn && conn->tls_want_write;
+    return conn && (conn->tls_want_write || conn->tls_read_wants_write);
+#else
+    (void)conn;
+    return false;
+#endif
+}
+
+static bool conn_read_wants_write(const tunnel_conn_t *conn)
+{
+#if CONFIG_ZREL_TUNNEL_TLS_PSK
+    return conn && conn->tls_read_wants_write;
+#else
+    (void)conn;
+    return false;
+#endif
+}
+
+static bool conn_write_wants_read(const tunnel_conn_t *conn)
+{
+#if CONFIG_ZREL_TUNNEL_TLS_PSK
+    return conn && conn->tls_write_wants_read;
 #else
     (void)conn;
     return false;
@@ -631,6 +672,32 @@ static void drain_queues_locked(uint32_t *out_tx_dropped, uint32_t *out_rx_dropp
         *out_rx_dropped = rx_dropped;
     }
 }
+
+#if CONFIG_ZREL_TUNNEL_ROLE_CLIENT
+static void reset_client_backoff(tunnel_ctx_t *ctx)
+{
+    ctx->reconnect_backoff_ms = 0;
+}
+
+static uint32_t schedule_client_reconnect(tunnel_ctx_t *ctx, int64_t now_us)
+{
+    uint32_t base_ms = (uint32_t)CONFIG_ZREL_TUNNEL_RECONNECT_MS;
+    uint32_t max_ms = ((uint32_t)CONFIG_ZREL_TUNNEL_RECONNECT_MAX_MS > base_ms)
+                          ? (uint32_t)CONFIG_ZREL_TUNNEL_RECONNECT_MAX_MS
+                          : base_ms;
+    uint32_t cur_ms = (ctx->reconnect_backoff_ms >= base_ms) ? ctx->reconnect_backoff_ms : base_ms;
+    if (cur_ms > max_ms) {
+        cur_ms = max_ms;
+    }
+
+    /* Apply +/-20% uniform jitter so reconnects do not lockstep on outage recovery. */
+    uint32_t spread = cur_ms / 5U;
+    uint32_t delay_ms = (cur_ms - spread) + (esp_random() % (2U * spread + 1U));
+    ctx->next_connect_us = now_us + (int64_t)delay_ms * 1000LL;
+    ctx->reconnect_backoff_ms = (cur_ms >= max_ms / 2U) ? max_ms : (cur_ms * 2U);
+    return delay_ms;
+}
+#endif /* CONFIG_ZREL_TUNNEL_ROLE_CLIENT */
 
 static void disconnect_peer(tunnel_ctx_t *ctx, const char *reason, bool graceful)
 {
@@ -677,7 +744,7 @@ static void disconnect_peer(tunnel_ctx_t *ctx, const char *reason, bool graceful
                  total_rx_drop);
     }
 #if CONFIG_ZREL_TUNNEL_ROLE_CLIENT
-    ctx->next_connect_us = esp_timer_get_time() + (int64_t)CONFIG_ZREL_TUNNEL_RECONNECT_MS * 1000LL;
+    (void)schedule_client_reconnect(ctx, esp_timer_get_time());
 #endif
 }
 
@@ -691,6 +758,11 @@ static void on_peer_connected(tunnel_ctx_t *ctx, tunnel_conn_t *conn)
 #if CONFIG_ZREL_TUNNEL_TLS_PSK
     conn->tls_want_read = true;
     conn->tls_want_write = false;
+    conn->tls_read_wants_write = false;
+    conn->tls_write_wants_read = false;
+#endif
+#if CONFIG_ZREL_TUNNEL_ROLE_CLIENT
+    reset_client_backoff(ctx);
 #endif
     ctx->rx_have = 0;
     ctx->tx_len = 0;
@@ -737,6 +809,12 @@ static void reject_pending_slot(tunnel_ctx_t *ctx, int slot, int64_t now_us, con
     }
     ctx->pending[slot] = NULL;
 
+#if CONFIG_ZREL_TUNNEL_ROLE_CLIENT
+    uint32_t retry_ms = schedule_client_reconnect(ctx, now_us);
+#else
+    (void)now_us;
+#endif
+
     if (tls_err != 0) {
         char err_buf[96];
         mbedtls_strerror(tls_err, err_buf, sizeof(err_buf));
@@ -744,28 +822,21 @@ static void reject_pending_slot(tunnel_ctx_t *ctx, int slot, int64_t now_us, con
         ESP_LOGW(TAG, "Rejected unauthenticated peer %s:%u (%s: %s / -0x%04x)",
                  conn->ip, conn->port, reason, err_buf, (unsigned)(-tls_err));
 #else
-        ESP_LOGW(TAG, "TLS handshake failed with %s:%u (%s: %s / -0x%04x); retrying in %d ms",
-                 conn->ip, conn->port, reason, err_buf, (unsigned)(-tls_err),
-                 CONFIG_ZREL_TUNNEL_RECONNECT_MS);
+        ESP_LOGW(TAG, "TLS handshake failed with %s:%u (%s: %s / -0x%04x); retrying in %" PRIu32 " ms",
+                 conn->ip, conn->port, reason, err_buf, (unsigned)(-tls_err), retry_ms);
 #endif
     } else {
 #if CONFIG_ZREL_TUNNEL_ROLE_SERVER
         ESP_LOGW(TAG, "Rejected unauthenticated peer %s:%u (%s)",
                  conn->ip, conn->port, reason);
 #else
-        ESP_LOGW(TAG, "TLS handshake failed with %s:%u (%s); retrying in %d ms",
-                 conn->ip, conn->port, reason, CONFIG_ZREL_TUNNEL_RECONNECT_MS);
+        ESP_LOGW(TAG, "TLS handshake failed with %s:%u (%s); retrying in %" PRIu32 " ms",
+                 conn->ip, conn->port, reason, retry_ms);
 #endif
     }
 
     conn_destroy(conn, false);
     record_tls_rejected();
-
-#if CONFIG_ZREL_TUNNEL_ROLE_CLIENT
-    ctx->next_connect_us = now_us + (int64_t)CONFIG_ZREL_TUNNEL_RECONNECT_MS * 1000LL;
-#else
-    (void)now_us;
-#endif
 }
 
 static void destroy_all_pending(tunnel_ctx_t *ctx)
@@ -965,6 +1036,10 @@ static bool flush_tx(tunnel_ctx_t *ctx, int64_t now_us)
             ctx->tx_len = 0;
             ctx->tx_sent = 0;
             ctx->tx_stall_start_us = 0;
+#if CONFIG_ZREL_TUNNEL_TLS_PSK
+            ctx->peer->tls_want_write = false;
+            ctx->peer->tls_write_wants_read = false;
+#endif
             return true;
         }
 
@@ -1271,14 +1346,13 @@ static void accept_pending_client(tunnel_ctx_t *ctx, int64_t now_us)
 #endif /* CONFIG_ZREL_TUNNEL_ROLE_SERVER */
 
 #if CONFIG_ZREL_TUNNEL_ROLE_CLIENT
-static void abort_connecting(tunnel_ctx_t *ctx, int64_t now_us)
+static void close_connecting_socket(tunnel_ctx_t *ctx)
 {
     if (ctx->connecting_fd >= 0) {
         close(ctx->connecting_fd);
         ctx->connecting_fd = -1;
         ctx->connect_ip[0] = '\0';
         ctx->connect_port = 0;
-        ctx->next_connect_us = now_us + (int64_t)CONFIG_ZREL_TUNNEL_RECONNECT_MS * 1000LL;
     }
 }
 
@@ -1287,7 +1361,7 @@ static void on_client_tcp_established(tunnel_ctx_t *ctx, int fd, const char *ip_
 {
     tunnel_conn_t *conn = conn_create(ctx, fd, ip_str, port, now_us);
     if (!conn) {
-        ctx->next_connect_us = now_us + (int64_t)CONFIG_ZREL_TUNNEL_RECONNECT_MS * 1000LL;
+        (void)schedule_client_reconnect(ctx, now_us);
         return;
     }
 #if CONFIG_ZREL_TUNNEL_TLS_PSK
@@ -1298,15 +1372,16 @@ static void on_client_tcp_established(tunnel_ctx_t *ctx, int fd, const char *ip_
 #endif
 }
 
-static void start_client_connect(tunnel_ctx_t *ctx, int64_t now_us)
+static void start_client_connect(tunnel_ctx_t *ctx, int64_t *io_now_us)
 {
+    int64_t now_us = *io_now_us;
     const char *host = CONFIG_ZREL_TUNNEL_SERVER_HOST;
     if (!host || host[0] == '\0') {
         if (!ctx->empty_host_warned) {
             ESP_LOGW(TAG, "Tunnel client role selected but CONFIG_ZREL_TUNNEL_SERVER_HOST is empty");
             ctx->empty_host_warned = true;
         }
-        ctx->next_connect_us = now_us + (int64_t)CONFIG_ZREL_TUNNEL_RECONNECT_MS * 1000LL;
+        (void)schedule_client_reconnect(ctx, now_us);
         return;
     }
     ctx->empty_host_warned = false;
@@ -1328,10 +1403,15 @@ static void start_client_connect(tunnel_ctx_t *ctx, int64_t now_us)
         char port_str[8];
         snprintf(port_str, sizeof(port_str), "%d", CONFIG_ZREL_TUNNEL_PORT);
         int gai = getaddrinfo(host, port_str, &hints, &res);
+        now_us = esp_timer_get_time();
+        *io_now_us = now_us;
         if (gai != 0 || !res) {
-            ESP_LOGW(TAG, "DNS lookup failed for '%s': err=%d; retrying in %d ms",
-                     host, gai, CONFIG_ZREL_TUNNEL_RECONNECT_MS);
-            ctx->next_connect_us = now_us + (int64_t)CONFIG_ZREL_TUNNEL_RECONNECT_MS * 1000LL;
+            if (res) {
+                freeaddrinfo(res);
+            }
+            uint32_t retry_ms = schedule_client_reconnect(ctx, now_us);
+            ESP_LOGW(TAG, "DNS lookup failed for '%s': err=%d; retrying in %" PRIu32 " ms",
+                     host, gai, retry_ms);
             return;
         }
         const struct sockaddr_in *sa = (const struct sockaddr_in *)res->ai_addr;
@@ -1342,13 +1422,14 @@ static void start_client_connect(tunnel_ctx_t *ctx, int64_t now_us)
 
     int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
     if (fd < 0) {
-        ESP_LOGW(TAG, "socket() failed for client: errno=%d", errno);
-        ctx->next_connect_us = now_us + (int64_t)CONFIG_ZREL_TUNNEL_RECONNECT_MS * 1000LL;
+        uint32_t retry_ms = schedule_client_reconnect(ctx, now_us);
+        ESP_LOGW(TAG, "socket() failed for client: errno=%d; retrying in %" PRIu32 " ms",
+                 errno, retry_ms);
         return;
     }
     if (set_nonblocking(fd) != 0) {
         close(fd);
-        ctx->next_connect_us = now_us + (int64_t)CONFIG_ZREL_TUNNEL_RECONNECT_MS * 1000LL;
+        (void)schedule_client_reconnect(ctx, now_us);
         return;
     }
 
@@ -1366,12 +1447,12 @@ static void start_client_connect(tunnel_ctx_t *ctx, int64_t now_us)
         ctx->connecting_fd = fd;
         ctx->connect_start_us = now_us;
     } else {
-        ESP_LOGW(TAG, "connect(%s:%d) failed: errno=%d; retrying in %d ms",
-                 resolved_ip, CONFIG_ZREL_TUNNEL_PORT, errno, CONFIG_ZREL_TUNNEL_RECONNECT_MS);
+        uint32_t retry_ms = schedule_client_reconnect(ctx, now_us);
+        ESP_LOGW(TAG, "connect(%s:%d) failed: errno=%d; retrying in %" PRIu32 " ms",
+                 resolved_ip, CONFIG_ZREL_TUNNEL_PORT, errno, retry_ms);
         close(fd);
         ctx->connect_ip[0] = '\0';
         ctx->connect_port = 0;
-        ctx->next_connect_us = now_us + (int64_t)CONFIG_ZREL_TUNNEL_RECONNECT_MS * 1000LL;
     }
 }
 
@@ -1393,9 +1474,10 @@ static void finish_client_connect(tunnel_ctx_t *ctx, int64_t now_us)
         ctx->connect_port = 0;
         on_client_tcp_established(ctx, fd, ip_copy, port, now_us);
     } else {
-        ESP_LOGW(TAG, "TCP connect to %s:%u failed: err=%d; retrying in %d ms",
-                 ctx->connect_ip, ctx->connect_port, so_err, CONFIG_ZREL_TUNNEL_RECONNECT_MS);
-        abort_connecting(ctx, now_us);
+        uint32_t retry_ms = schedule_client_reconnect(ctx, now_us);
+        ESP_LOGW(TAG, "TCP connect to %s:%u failed: err=%d; retrying in %" PRIu32 " ms",
+                 ctx->connect_ip, ctx->connect_port, so_err, retry_ms);
+        close_connecting_socket(ctx);
     }
 }
 #endif /* CONFIG_ZREL_TUNNEL_ROLE_CLIENT */
@@ -1425,7 +1507,7 @@ static void maybe_log_stats(tunnel_ctx_t *ctx, int64_t now_us, bool net_up)
 #if CONFIG_ZREL_TUNNEL_TLS_PSK
                  " rej=%" PRIu32
 #endif
-                 " vtx=%" PRIu32 "/%" PRIu32 " mir=%" PRIu32 " vrx=%" PRIu32 "/%" PRIu32,
+                 " vtx=%" PRIu32 "/%" PRIu32 " mir=%" PRIu32 " vrx=%" PRIu32 "/%" PRIu32 " dedup=%" PRIu32,
                  role_str(),
                  ctx->peer->ip, ctx->peer->port,
                  peer.short_addr, peer.pan_id, peer.channel,
@@ -1441,7 +1523,8 @@ static void maybe_log_stats(tunnel_ctx_t *ctx, int64_t now_us, bool net_up)
 #endif
                  local.vtx_unicast_ok, local.vtx_unicast_fail,
                  local.tx_bcast_mirrored,
-                 local.vrx_injected, local.vrx_dropped);
+                 local.vrx_injected, local.vrx_dropped,
+                 local.rx_bcast_dedup);
     } else {
         ESP_LOGI(TAG,
                  "Stats [%s] %s net=%s tx=%" PRIu32 " rx=%" PRIu32
@@ -1449,7 +1532,7 @@ static void maybe_log_stats(tunnel_ctx_t *ctx, int64_t now_us, bool net_up)
 #if CONFIG_ZREL_TUNNEL_TLS_PSK
                  " rej=%" PRIu32
 #endif
-                 " vtx=%" PRIu32 "/%" PRIu32 " mir=%" PRIu32 " vrx=%" PRIu32 "/%" PRIu32,
+                 " vtx=%" PRIu32 "/%" PRIu32 " mir=%" PRIu32 " vrx=%" PRIu32 "/%" PRIu32 " dedup=%" PRIu32,
                  role_str(),
                  connected ? "UP(no-hello)" : "DOWN",
                  net_up ? "up" : "down",
@@ -1461,7 +1544,8 @@ static void maybe_log_stats(tunnel_ctx_t *ctx, int64_t now_us, bool net_up)
 #endif
                  local.vtx_unicast_ok, local.vtx_unicast_fail,
                  local.tx_bcast_mirrored,
-                 local.vrx_injected, local.vrx_dropped);
+                 local.vrx_injected, local.vrx_dropped,
+                 local.rx_bcast_dedup);
     }
 #else
     (void)ctx;
@@ -1577,8 +1661,9 @@ static void tunnel_task(void *arg)
 #if CONFIG_ZREL_TUNNEL_ROLE_SERVER
             close_listener(ctx);
 #else
-            abort_connecting(ctx, now_us);
+            close_connecting_socket(ctx);
             ctx->next_connect_us = 0;
+            reset_client_backoff(ctx);
 #endif
         } else {
 #if CONFIG_ZREL_TUNNEL_ROLE_SERVER
@@ -1591,16 +1676,17 @@ static void tunnel_task(void *arg)
             }
 #endif
             if (!busy && now_us >= ctx->next_connect_us) {
-                start_client_connect(ctx, now_us);
+                start_client_connect(ctx, &now_us);
             }
 #endif
         }
 
 #if CONFIG_ZREL_TUNNEL_ROLE_CLIENT
         if (ctx->connecting_fd >= 0 && (now_us - ctx->connect_start_us) >= timeout_us) {
-            ESP_LOGW(TAG, "TCP connect timeout to %s:%u; retrying in %d ms",
-                     ctx->connect_ip, ctx->connect_port, CONFIG_ZREL_TUNNEL_RECONNECT_MS);
-            abort_connecting(ctx, now_us);
+            uint32_t retry_ms = schedule_client_reconnect(ctx, now_us);
+            ESP_LOGW(TAG, "TCP connect timeout to %s:%u; retrying in %" PRIu32 " ms",
+                     ctx->connect_ip, ctx->connect_port, retry_ms);
+            close_connecting_socket(ctx);
         }
 #endif
 
@@ -1668,7 +1754,8 @@ static void tunnel_task(void *arg)
         if (peer_fd_snap >= 0) {
             FD_SET(peer_fd_snap, &rfds);
             FD_SET(peer_fd_snap, &efds);
-            if (ctx->tx_sent < ctx->tx_len || conn_wants_write(peer_snap)) {
+            if ((ctx->tx_sent < ctx->tx_len && !conn_write_wants_read(peer_snap)) ||
+                conn_wants_write(peer_snap)) {
                 FD_SET(peer_fd_snap, &wfds);
             }
             if (peer_fd_snap > max_fd) {
@@ -1728,12 +1815,15 @@ static void tunnel_task(void *arg)
             if (FD_ISSET(peer_fd_snap, &efds)) {
                 disconnect_peer(ctx, "socket exception", false);
             }
-            if (ctx->peer == peer_snap && FD_ISSET(peer_fd_snap, &rfds)) {
+            if (ctx->peer == peer_snap &&
+                (FD_ISSET(peer_fd_snap, &rfds) ||
+                 (FD_ISSET(peer_fd_snap, &wfds) && conn_read_wants_write(peer_snap)))) {
                 process_rx(ctx, now_us);
             }
             if (ctx->peer == peer_snap &&
                 (FD_ISSET(peer_fd_snap, &wfds) || ctx->pong_pending || ctx->hello_pending ||
-                 ctx->tx_len > ctx->tx_sent)) {
+                 (ctx->tx_len > ctx->tx_sent &&
+                  (!conn_write_wants_read(peer_snap) || FD_ISSET(peer_fd_snap, &rfds))))) {
                 flush_tx(ctx, now_us);
             }
         }

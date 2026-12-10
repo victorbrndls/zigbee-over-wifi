@@ -14,6 +14,10 @@
 #define WS2812_RMT_RESOLUTION_HZ   10000000 // 10 MHz -> 0.1 us per tick
 #define STATUS_LED_BRIGHTNESS      24
 #define STATUS_LED_BLINK_PERIOD_US 300000
+#define STATUS_LED_TX_QUEUE_DEPTH  4
+#define STATUS_LED_WAIT_TIMEOUT_MS 50
+#define STATUS_LED_MUTEX_TICKS \
+    (pdMS_TO_TICKS(STATUS_LED_WAIT_TIMEOUT_MS) > 0 ? pdMS_TO_TICKS(STATUS_LED_WAIT_TIMEOUT_MS) : (TickType_t)1)
 
 static const char *TAG = "status_led";
 
@@ -31,6 +35,8 @@ static esp_timer_handle_t s_blink_timer;
 static SemaphoreHandle_t s_mutex;
 static status_led_state_t s_state = STATUS_LED_OFF;
 static bool s_blink_on;
+static uint8_t s_grb_bufs[STATUS_LED_TX_QUEUE_DEPTH][3];
+static size_t s_grb_slot;
 
 RMT_ENCODER_FUNC_ATTR
 static size_t ws2812_encode(rmt_encoder_t *encoder, rmt_channel_handle_t channel,
@@ -149,13 +155,19 @@ err:
 
 static void write_rgb(uint8_t r, uint8_t g, uint8_t b)
 {
-    uint8_t grb[3] = {g, r, b};
+    uint8_t *grb = s_grb_bufs[s_grb_slot];
+    s_grb_slot = (s_grb_slot + 1U) % STATUS_LED_TX_QUEUE_DEPTH;
+    grb[0] = g;
+    grb[1] = r;
+    grb[2] = b;
+
     rmt_transmit_config_t tx_config = {
         .loop_count = 0,
+        .flags.queue_nonblocking = 1,
     };
-    esp_err_t err = rmt_transmit(s_channel, s_encoder, grb, sizeof(grb), &tx_config);
+    esp_err_t err = rmt_transmit(s_channel, s_encoder, grb, 3U, &tx_config);
     if (err == ESP_OK) {
-        err = rmt_tx_wait_all_done(s_channel, portMAX_DELAY);
+        err = rmt_tx_wait_all_done(s_channel, STATUS_LED_WAIT_TIMEOUT_MS);
     }
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "LED transmit failed: %s", esp_err_to_name(err));
@@ -165,7 +177,7 @@ static void write_rgb(uint8_t r, uint8_t g, uint8_t b)
 static void blink_timer_cb(void *arg)
 {
     (void)arg;
-    if (xSemaphoreTake(s_mutex, portMAX_DELAY) == pdTRUE) {
+    if (xSemaphoreTake(s_mutex, STATUS_LED_MUTEX_TICKS) == pdTRUE) {
         if (s_state == STATUS_LED_CONNECTING) {
             s_blink_on = !s_blink_on;
             write_rgb(0, 0, s_blink_on ? STATUS_LED_BRIGHTNESS : 0);
@@ -186,7 +198,7 @@ esp_err_t status_led_init(int gpio_num)
         .gpio_num = gpio_num,
         .mem_block_symbols = 64,
         .resolution_hz = WS2812_RMT_RESOLUTION_HZ,
-        .trans_queue_depth = 4,
+        .trans_queue_depth = STATUS_LED_TX_QUEUE_DEPTH,
     };
     ESP_RETURN_ON_ERROR(rmt_new_tx_channel(&tx_chan_config, &s_channel),
                         TAG, "create RMT TX channel failed");
@@ -212,7 +224,10 @@ void status_led_set_state(status_led_state_t state)
     if (!s_mutex || !s_channel) {
         return;
     }
-    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    if (xSemaphoreTake(s_mutex, STATUS_LED_MUTEX_TICKS) != pdTRUE) {
+        ESP_LOGW(TAG, "Timed out acquiring status LED mutex");
+        return;
+    }
     if (state == s_state) {
         xSemaphoreGive(s_mutex);
         return;

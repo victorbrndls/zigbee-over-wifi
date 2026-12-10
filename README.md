@@ -31,7 +31,7 @@ flowchart LR
 
 - Wraps `esp_radio_spinel_set_callbacks`, `esp_radio_spinel_set_panid`, `esp_radio_spinel_set_short_address`, `esp_radio_spinel_set_extended_address`, `esp_radio_spinel_receive`, `esp_radio_spinel_transmit`, `esp_radio_spinel_radio_update`, and `esp_radio_spinel_radio_process` at link time (`wifi/main/CMakeLists.txt`).
 - **Unicast forwarding:** Intercepts frames addressed to the remote peer's Zigbee short or extended address and sends them over the tunnel, synthesizing a local MAC ACK when the tunnel is up (or `NO_ACK` when down).
-- **Broadcast mirroring & loop prevention:** Mirrors outgoing broadcasts across the tunnel and suppresses reflected or duplicate broadcasts using a 16-entry ring buffer with a `500 ms` deduplication window.
+- **Broadcast mirroring & loop prevention:** Mirrors outgoing broadcasts across the tunnel and suppresses reflected or duplicate broadcasts using a 64-entry ring buffer with a `500 ms` deduplication window.
 - **Non-blocking RX injection:** Wakes the Zigbee task's `select()` mainloop via `eventfd` when tunneled frames arrive and delivers them through the registered `receive_done` callback.
 - **ESP-IDF v5.5.1 `RadioSpinel::Receive()` race workaround:** Defers `esp_radio_spinel_receive()` calls while an RF transmission is in flight until `transmit_done` or `transmit_failed` fires, preventing cleared `mTxRadioTid` state during commissioning/TCLK exchange.
 
@@ -228,7 +228,8 @@ The onboard WS2812B LED reflects 802.15.4 RCP and Spinel host state:
 | `ZREL_TUNNEL_SERVER_HOST` | `""` | Server IPv4 address or DDNS hostname (Client role). |
 | `ZREL_TUNNEL_KEEPALIVE_MS` | `5000` | Application-level `PING` keepalive interval. |
 | `ZREL_TUNNEL_TIMEOUT_MS` | `15000` | Peer inactivity timeout before closing the tunnel socket. |
-| `ZREL_TUNNEL_RECONNECT_MS` | `3000` | Client reconnect backoff after failure or disconnect. |
+| `ZREL_TUNNEL_RECONNECT_MS` | `1000` | Client initial reconnect backoff (exponential with jitter). |
+| `ZREL_TUNNEL_RECONNECT_MAX_MS` | `15000` | Client maximum reconnect backoff cap. |
 | `ZREL_TUNNEL_QUEUE_DEPTH` | `16` | Bounded TX/RX Zigbee frame queue depth (flushed on disconnect). |
 | `ZREL_TUNNEL_STATS_INTERVAL_SEC` | `30` | Periodic tunnel stats log interval (`0` disables). |
 

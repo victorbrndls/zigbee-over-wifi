@@ -141,12 +141,21 @@ menu "ZREL TCP Tunnel"
             Time in milliseconds without received data before disconnecting the peer.
 
     config ZREL_TUNNEL_RECONNECT_MS
-        int "Client reconnect backoff (ms)"
+        int "Client reconnect initial backoff (ms)"
         range 500 30000
-        default 3000
+        default 1000
         depends on ZREL_TUNNEL_ROLE_CLIENT
         help
-            Delay in milliseconds before retrying TCP connection on failure or disconnect.
+            Initial delay in milliseconds before retrying TCP connection on failure or
+            disconnect; doubles on consecutive failures up to ZREL_TUNNEL_RECONNECT_MAX_MS.
+
+    config ZREL_TUNNEL_RECONNECT_MAX_MS
+        int "Client reconnect maximum backoff (ms)"
+        range 1000 120000
+        default 15000
+        depends on ZREL_TUNNEL_ROLE_CLIENT
+        help
+            Maximum delay cap in milliseconds for exponential client reconnect backoff.
 
     config ZREL_TUNNEL_QUEUE_DEPTH
         int "Bounded TX/RX Zigbee frame queue depth"
