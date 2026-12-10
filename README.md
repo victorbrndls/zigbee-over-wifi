@@ -68,6 +68,8 @@ Keep USB cables/power separate from the UART1 wires so each board retains its `U
 ```text
 zrel-esp/
 ├── wifi/                        # ESP32-S3 firmware (Zigbee Router + Spinel hook + TLS-PSK tunnel + OTA)
+│   ├── .vscode/
+│   │   └── tasks.json           # VS Code tasks for Server/Client USB flash & OTA push
 │   ├── main/
 │   │   ├── zrel_wifi.c          # Wi-Fi STA setup, reconnects, eventfd, task startup
 │   │   ├── zigbee_router.c      # ESP-Zigbee Router stack & neighbor/route logging
@@ -81,7 +83,8 @@ zrel-esp/
 │   │   └── wifi_secrets.h.example
 │   ├── tools/
 │   │   ├── idf.ps1              # Invoke ESP-IDF idf.py without shell activation
-│   │   └── idf-role.ps1         # Build/flash isolated build-server/ and build-client/ trees
+│   │   ├── idf-role.ps1         # Build/flash isolated build-server/ and build-client/ trees
+│   │   └── ota.ps1              # Build, validate, and push OTA updates to Site B / Site A
 │   ├── partitions.csv           # otadata + ota_0 (3M) + ota_1 (3M) + pinned zb_storage/zb_fct
 │   └── sdkconfig.defaults
 └── zigbee/                      # ESP32-C6 firmware (OpenThread 802.15.4 UART Spinel RCP)
@@ -147,11 +150,10 @@ Copy [`wifi/main/board_config.h.example`](wifi/main/board_config.h.example) to `
 
 Choose whichever workflow fits what you're doing:
 
-1. **Single-toggle USB flash (VS Code Build/Flash or plain `idf.py build flash`):**
-   - Flip `#define ZREL_FLASH_SERVER true` (Site A / Server) or `false` (Site B / Client) at the top of `wifi/main/board_config.h` — all other values for both boards stay preserved and only the active board's credentials/host are compiled into `zrel_wifi.bin`.
-   - Build and flash as usual (e.g., VS Code ESP-IDF extension, `idf.py build flash monitor`, or `.\tools\idf.ps1 build flash monitor`).
+1. **VS Code Tasks (recommended on Windows — zero toggling):**
+   - Open the Command Palette (`Ctrl+Shift+B` for build/flash tasks, or `Tasks: Run Task` for all tasks) and pick **Wi-Fi: Build, Flash & Monitor — Server (Site A)** or **Client (Site B)** (defined in [`wifi/.vscode/tasks.json`](wifi/.vscode/tasks.json)). Both read from the same `board_config.h` and `wifi_secrets.h` without editing `ZREL_FLASH_SERVER`.
 
-2. **Batch OTA / parallel role builds (`wifi/tools/idf-role.ps1`):**
+2. **PowerShell CLI (`wifi/tools/idf-role.ps1`):**
    - Build or flash both roles into separate `build-server/` and `build-client/` directories from the **same** `board_config.h` + `wifi_secrets.h` without flipping `ZREL_FLASH_SERVER`:
 
 ```powershell
@@ -164,6 +166,10 @@ cd wifi
 .\tools\idf-role.ps1 client -p COM_B flash monitor
 ```
 
+3. **Single-toggle USB flash (ESP-IDF extension buttons or plain `idf.py build flash`):**
+   - Flip `#define ZREL_FLASH_SERVER true` (Site A / Server) or `false` (Site B / Client) at the top of `wifi/main/board_config.h` — all other values for both boards stay preserved and only the active board's credentials/host are compiled into `zrel_wifi.bin`.
+   - Build and flash as usual (e.g., ESP-IDF sidebar buttons, `idf.py build flash monitor`, or `.\tools\idf.ps1 build flash monitor`).
+
 Alternatively, with an active ESP-IDF shell, pass `-B build-server -DZREL_ROLE_OVERRIDE=1` (or `2` for client).
 
 ---
@@ -173,6 +179,18 @@ Alternatively, with an active ESP-IDF shell, pass `-B build-server -DZREL_ROLE_O
 Both S3s use two `3 MB` OTA slots (`ota_0` / `ota_1` in [`wifi/partitions.csv`](wifi/partitions.csv)) with `zb_storage` and `zb_fct` pinned at fixed offsets (`0x620000` / `0x624000`) so Zigbee pairings survive all updates. Site A runs an unauthenticated LAN HTTP server (`ZREL_SERVER_OTA_HTTP_PORT`, default `8080`; **do not port-forward this port on your router**) and relays Site B updates over the existing TLS-PSK tunnel—working even when Site B is behind CGNAT or a phone hotspot without needing Site B's IP.
 
 Every `zrel_wifi.bin` embeds its compiled role (`server` vs. `client`), so `/ota/local` and `/ota/remote` reject mismatched binaries before erasing flash.
+
+You can trigger OTA directly from VS Code (`Tasks: Run Task` → **Wi-Fi OTA: Status / Client / Server / Both**) or via [`wifi/tools/ota.ps1`](wifi/tools/ota.ps1) (set `ZREL_SERVER_OTA_HOST` in `wifi/main/board_config.h` to skip the LAN IP prompt):
+
+```powershell
+# Check status, push Site B (remote), push Site A (local), or update both in sequence:
+.\wifi\tools\ota.ps1 status
+.\wifi\tools\ota.ps1 remote
+.\wifi\tools\ota.ps1 local
+.\wifi\tools\ota.ps1 both
+```
+
+Or with raw `curl`:
 
 ```bash
 # 1. Check current slots, firmware versions, and Site B tunnel/FW status:

@@ -21,6 +21,7 @@
 #define ZREL_SERVER_TUNNEL_PORT          54321 /* local TCP port Site A listens on */
 #define ZREL_SERVER_OTA_HTTP_ENABLED     true  /* unauthenticated LAN HTTP OTA server */
 #define ZREL_SERVER_OTA_HTTP_PORT        8080  /* do NOT port-forward on WAN router */
+#define ZREL_SERVER_OTA_HOST             ""    /* Site A LAN IP for tools/ota.ps1 (not compiled into firmware; leave "" to prompt) */
 
 /* ============================================================================
  * SITE B — CLIENT BOARD (preserved when flashing Server)

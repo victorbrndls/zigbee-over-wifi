@@ -21,7 +21,8 @@ __pycache__/
 .venv/
 
 # IDE and editor files (machine-specific paths, ports, and caches)
-.vscode/
+**/.vscode/*
+!/wifi/.vscode/tasks.json
 .idea/
 *.swp
 *.swo
