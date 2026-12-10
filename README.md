@@ -39,7 +39,7 @@ flowchart LR
 
 - **Binary framing:** Length-checked packets (`"ZR"` magic, protocol version `1`) carrying `HELLO` (PAN ID, channel, short address, IEEE extended address), `PING`/`PONG` keepalives, and `ZIGBEE_FRAME` PSDUs.
 - **TLS 1.2 PSK:** Uses mbedTLS with `MBEDTLS_TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256` (fallback `MBEDTLS_TLS_PSK_WITH_AES_128_GCM_SHA256`) for mutual authentication and transport encryption.
-- **Authenticate-before-replace:** Incoming sockets must complete the TLS-PSK handshake within `ZREL_TUNNEL_HANDSHAKE_TIMEOUT_MS` (default `3000 ms`) before promoting or replacing an active peer connection, so unauthenticated port scans cannot disrupt a live session.
+- **Authenticate-before-replace:** Incoming sockets must complete the TLS-PSK handshake within `ZREL_TUNNEL_HANDSHAKE_TIMEOUT_MS` (default `5000 ms`) before promoting or replacing an active peer connection, so unauthenticated port scans cannot disrupt a live session.
 - **Bounded queues & stale-frame discard:** TX and RX queues are bounded (`ZREL_TUNNEL_QUEUE_DEPTH`, default `16`) and flushed on disconnect. The client re-resolves `ZREL_CLIENT_SERVER_HOST` on every reconnect to stay resilient to DDNS IP updates.
 
 ---

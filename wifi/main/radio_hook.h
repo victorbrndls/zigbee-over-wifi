@@ -27,6 +27,7 @@ typedef struct {
     uint32_t tx_bcast_mirrored;
     uint32_t vrx_injected;
     uint32_t vrx_dropped;
+    uint32_t vrx_bcast_dedup;
 } radio_hook_local_state_t;
 
 /**

@@ -1,4 +1,5 @@
 #include <assert.h>
+#include <inttypes.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -35,18 +36,65 @@
 #endif
 #endif
 
-#define WIFI_RECONNECT_INTERVAL_US ((uint64_t)ZREL_WIFI_RETRY_INTERVAL_SEC * 1000000ULL)
-
 static const char *TAG = "zrel_wifi";
 static esp_netif_t *s_sta;
 static esp_timer_handle_t s_reconnect_timer;
 static bool s_scan_before_connect;
-static bool s_boot_scan = true;
+static uint32_t s_retry_delay_sec;
 
-static void schedule_reconnect(void)
+static const char *wifi_reason_to_str(uint8_t reason)
 {
+    switch (reason) {
+    case 2:
+        return "AUTH_EXPIRE";
+    case 4:
+        return "ASSOC_EXPIRE";
+    case 6:
+        return "NOT_AUTHED";
+    case 7:
+        return "NOT_ASSOCED";
+    case 8:
+        return "ASSOC_LEAVE";
+    case 15:
+        return "4WAY_HANDSHAKE_TIMEOUT";
+    case 23:
+        return "802_1X_AUTH_FAILED";
+    case 200:
+        return "BEACON_TIMEOUT";
+    case 201:
+        return "NO_AP_FOUND";
+    case 202:
+        return "AUTH_FAIL";
+    case 203:
+        return "ASSOC_FAIL";
+    case 204:
+        return "HANDSHAKE_TIMEOUT";
+    case 205:
+        return "CONNECTION_FAIL";
+    case 206:
+        return "AP_TSF_RESET";
+    case 210:
+        return "NO_AP_FOUND_COMPAT_SEC";
+    case 211:
+        return "NO_AP_FOUND_AUTHMODE";
+    case 212:
+        return "NO_AP_FOUND_RSSI";
+    default:
+        return "OTHER";
+    }
+}
+
+static uint32_t schedule_reconnect(void)
+{
+    uint32_t delay_sec = (s_retry_delay_sec == 0U) ? 2U : (s_retry_delay_sec * 2U);
+    if (delay_sec > (uint32_t)ZREL_WIFI_RETRY_INTERVAL_SEC) {
+        delay_sec = (uint32_t)ZREL_WIFI_RETRY_INTERVAL_SEC;
+    }
+    s_retry_delay_sec = delay_sec;
+
     esp_timer_stop(s_reconnect_timer);
-    ESP_ERROR_CHECK(esp_timer_start_once(s_reconnect_timer, WIFI_RECONNECT_INTERVAL_US));
+    ESP_ERROR_CHECK(esp_timer_start_once(s_reconnect_timer, (uint64_t)delay_sec * 1000000ULL));
+    return delay_sec;
 }
 
 static void reconnect(void *arg)
@@ -57,8 +105,11 @@ static void reconnect(void *arg)
         s_scan_before_connect = false;
         wifi_scan_config_t scan = {
             .show_hidden = true,
-            .scan_type = WIFI_SCAN_TYPE_PASSIVE,
-            .scan_time.passive = 360,
+            .scan_type = WIFI_SCAN_TYPE_ACTIVE,
+            .scan_time.active = {
+                .min = 60,
+                .max = 120,
+            },
         };
         if (esp_wifi_scan_start(&scan, false) == ESP_OK) {
             return; // Connect after WIFI_EVENT_SCAN_DONE.
@@ -68,7 +119,7 @@ static void reconnect(void *arg)
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "Connect request failed: %s", esp_err_to_name(err));
         status_led_set_state(STATUS_LED_ERROR);
-        schedule_reconnect();
+        (void)schedule_reconnect();
     }
 }
 
@@ -77,6 +128,7 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
     (void)arg;
     if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         esp_timer_stop(s_reconnect_timer);
+        s_retry_delay_sec = 0;
         const ip_event_got_ip_t *event = data;
         ESP_LOGI(TAG, "Got IP: " IPSTR ", netmask: " IPSTR ", gw: " IPSTR,
                  IP2STR(&event->ip_info.ip),
@@ -105,19 +157,19 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
             }
         }
         esp_wifi_clear_ap_list();
-        s_boot_scan = false;
         reconnect(NULL);
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
-        s_scan_before_connect = s_boot_scan;
+        s_retry_delay_sec = 0;
+        s_scan_before_connect = false;
         reconnect(NULL);
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         const wifi_event_sta_disconnected_t *event = data;
-        s_scan_before_connect = event->reason == WIFI_REASON_NO_AP_FOUND;
-        ESP_LOGW(TAG, "Disconnected (reason %u); retrying in %d seconds",
-                 event->reason, ZREL_WIFI_RETRY_INTERVAL_SEC);
+        s_scan_before_connect = (event->reason == WIFI_REASON_NO_AP_FOUND);
         status_led_set_state(STATUS_LED_ERROR);
         tunnel_set_network_up(false);
-        schedule_reconnect();
+        uint32_t delay_sec = schedule_reconnect();
+        ESP_LOGW(TAG, "Disconnected (reason %u: %s); retrying in %" PRIu32 " seconds",
+                 event->reason, wifi_reason_to_str(event->reason), delay_sec);
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_CONNECTED) {
         wifi_ap_record_t upstream;
         if (esp_wifi_sta_get_ap_info(&upstream) == ESP_OK) {
@@ -168,7 +220,12 @@ void app_main(void)
             .password = ZREL_ACTIVE_WIFI_PASSWORD,
             .scan_method = WIFI_ALL_CHANNEL_SCAN,
             .threshold.authmode = WIFI_AUTH_WPA2_PSK,
+            .pmf_cfg = {
+                .capable = true,
+                .required = false,
+            },
             .sae_pwe_h2e = WPA3_SAE_PWE_BOTH,
+            .failure_retry_cnt = 3,
         },
     };
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &sta));

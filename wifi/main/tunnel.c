@@ -367,8 +367,9 @@ static int set_nonblocking(int fd)
 static void configure_connected_socket(int fd)
 {
     int one = 1;
-    int keepidle = 5;
-    int keepintvl = 2;
+    int timeout_sec = (int)(get_effective_timeout_us() / 1000000LL);
+    int keepidle = (timeout_sec > 10) ? timeout_sec : 10;
+    int keepintvl = (timeout_sec / 5 > 2) ? (timeout_sec / 5) : 2;
     int keepcnt = 3;
 
     if (set_nonblocking(fd) != 0) {
@@ -1972,6 +1973,13 @@ static void start_client_connect(tunnel_ctx_t *ctx, int64_t *io_now_us)
         server_addr.sin_addr = sa->sin_addr;
         inet_ntop(AF_INET, &server_addr.sin_addr, resolved_ip, sizeof(resolved_ip));
         freeaddrinfo(res);
+
+        xSemaphoreTake(s_mutex, portMAX_DELAY);
+        bool net_still_up = s_net_up;
+        xSemaphoreGive(s_mutex);
+        if (!net_still_up) {
+            return;
+        }
     }
 
     int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
@@ -2061,7 +2069,8 @@ static void maybe_log_stats(tunnel_ctx_t *ctx, int64_t now_us, bool net_up)
 #if ZREL_TUNNEL_TLS_PSK
                  " rej=%" PRIu32
 #endif
-                 " vtx=%" PRIu32 "/%" PRIu32 " mir=%" PRIu32 " vrx=%" PRIu32 "/%" PRIu32 " dedup=%" PRIu32,
+                 " vtx=%" PRIu32 "/%" PRIu32 " mir=%" PRIu32 " vrx=%" PRIu32 "/%" PRIu32
+                 " dedup=%" PRIu32 "/%" PRIu32,
                  role_str(),
                  ctx->peer->ip, ctx->peer->port,
                  peer.short_addr, peer.pan_id, peer.channel,
@@ -2078,7 +2087,7 @@ static void maybe_log_stats(tunnel_ctx_t *ctx, int64_t now_us, bool net_up)
                  local.vtx_unicast_ok, local.vtx_unicast_fail,
                  local.tx_bcast_mirrored,
                  local.vrx_injected, local.vrx_dropped,
-                 local.rx_bcast_dedup);
+                 local.rx_bcast_dedup, local.vrx_bcast_dedup);
     } else {
         ESP_LOGI(TAG,
                  "Stats [%s] %s net=%s tx=%" PRIu32 " rx=%" PRIu32
@@ -2086,7 +2095,8 @@ static void maybe_log_stats(tunnel_ctx_t *ctx, int64_t now_us, bool net_up)
 #if ZREL_TUNNEL_TLS_PSK
                  " rej=%" PRIu32
 #endif
-                 " vtx=%" PRIu32 "/%" PRIu32 " mir=%" PRIu32 " vrx=%" PRIu32 "/%" PRIu32 " dedup=%" PRIu32,
+                 " vtx=%" PRIu32 "/%" PRIu32 " mir=%" PRIu32 " vrx=%" PRIu32 "/%" PRIu32
+                 " dedup=%" PRIu32 "/%" PRIu32,
                  role_str(),
                  connected ? "UP(no-hello)" : "DOWN",
                  net_up ? "up" : "down",
@@ -2099,7 +2109,7 @@ static void maybe_log_stats(tunnel_ctx_t *ctx, int64_t now_us, bool net_up)
                  local.vtx_unicast_ok, local.vtx_unicast_fail,
                  local.tx_bcast_mirrored,
                  local.vrx_injected, local.vrx_dropped,
-                 local.rx_bcast_dedup);
+                 local.rx_bcast_dedup, local.vrx_bcast_dedup);
     }
 #else
     (void)ctx;
@@ -2367,7 +2377,15 @@ static void tunnel_task(void *arg)
         /* Handle existing peer I/O BEFORE accepting/promoting pending peers. */
         if (peer_fd_snap >= 0 && ctx->peer == peer_snap) {
             if (FD_ISSET(peer_fd_snap, &efds)) {
-                disconnect_peer(ctx, "socket exception", false);
+                int so_err = 0;
+                socklen_t so_len = sizeof(so_err);
+                char reason_buf[48];
+                if (getsockopt(peer_fd_snap, SOL_SOCKET, SO_ERROR, &so_err, &so_len) == 0 && so_err != 0) {
+                    snprintf(reason_buf, sizeof(reason_buf), "socket exception (err=%d)", so_err);
+                } else {
+                    snprintf(reason_buf, sizeof(reason_buf), "socket exception");
+                }
+                disconnect_peer(ctx, reason_buf, false);
             }
             if (ctx->peer == peer_snap &&
                 (FD_ISSET(peer_fd_snap, &rfds) ||

@@ -16,6 +16,7 @@
 #include "ha/esp_zigbee_ha_standard.h"
 #include "nwk/esp_zigbee_nwk.h"
 #include "radio_hook.h"
+#include "tunnel.h"
 #include "zcl/esp_zigbee_zcl_basic.h"
 #include "zrel_config.h"
 
@@ -81,6 +82,54 @@ static const char *rel_to_str(uint8_t rel)
     }
 }
 
+static const char *nwk_status_to_str(uint8_t status)
+{
+    switch (status) {
+    case ESP_ZB_NWK_COMMAND_STATUS_NO_ROUTE_AVAILABLE:
+        return "NO_ROUTE_AVAILABLE";
+    case ESP_ZB_NWK_COMMAND_STATUS_TREE_LINK_FAILURE:
+        return "TREE_LINK_FAILURE";
+    case ESP_ZB_NWK_COMMAND_STATUS_NONE_TREE_LINK_FAILURE:
+        return "NONE_TREE_LINK_FAILURE";
+    case ESP_ZB_NWK_COMMAND_STATUS_LOW_BATTERY_LEVEL:
+        return "LOW_BATTERY_LEVEL";
+    case ESP_ZB_NWK_COMMAND_STATUS_NO_ROUTING_CAPACITY:
+        return "NO_ROUTING_CAPACITY";
+    case ESP_ZB_NWK_COMMAND_STATUS_NO_INDIRECT_CAPACITY:
+        return "NO_INDIRECT_CAPACITY";
+    case ESP_ZB_NWK_COMMAND_STATUS_INDIRECT_TRANSACTION_EXPIRY:
+        return "INDIRECT_TRANSACTION_EXPIRY";
+    case ESP_ZB_NWK_COMMAND_STATUS_TARGET_DEVICE_UNAVAILABLE:
+        return "TARGET_DEVICE_UNAVAILABLE";
+    case ESP_ZB_NWK_COMMAND_STATUS_TARGET_ADDRESS_UNALLOCATED:
+        return "TARGET_ADDRESS_UNALLOCATED";
+    case ESP_ZB_NWK_COMMAND_STATUS_PARENT_LINK_FAILURE:
+        return "PARENT_LINK_FAILURE";
+    case ESP_ZB_NWK_COMMAND_STATUS_VALIDATE_ROUTE:
+        return "VALIDATE_ROUTE";
+    case ESP_ZB_NWK_COMMAND_STATUS_SOURCE_ROUTE_FAILURE:
+        return "SOURCE_ROUTE_FAILURE";
+    case ESP_ZB_NWK_COMMAND_STATUS_MANY_TO_ONE_ROUTE_FAILURE:
+        return "MANY_TO_ONE_ROUTE_FAILURE";
+    case ESP_ZB_NWK_COMMAND_STATUS_ADDRESS_CONFLICT:
+        return "ADDRESS_CONFLICT";
+    case ESP_ZB_NWK_COMMAND_STATUS_VERIFY_ADDRESS:
+        return "VERIFY_ADDRESS";
+    case ESP_ZB_NWK_COMMAND_STATUS_PAN_IDENTIFIER_UPDATE:
+        return "PAN_IDENTIFIER_UPDATE";
+    case ESP_ZB_NWK_COMMAND_STATUS_NETWORK_ADDRESS_UPDATE:
+        return "NETWORK_ADDRESS_UPDATE";
+    case ESP_ZB_NWK_COMMAND_STATUS_BAD_FRAME_COUNTER:
+        return "BAD_FRAME_COUNTER";
+    case ESP_ZB_NWK_COMMAND_STATUS_BAD_KEY_SEQUENCE_NUMBER:
+        return "BAD_KEY_SEQUENCE_NUMBER";
+    case ESP_ZB_NWK_COMMAND_STATUS_UNKNOWN_COMMAND:
+        return "UNKNOWN_COMMAND";
+    default:
+        return "UNKNOWN";
+    }
+}
+
 static void log_neighbor_and_route_tables(uint8_t param)
 {
     (void)param;
@@ -95,8 +144,9 @@ static void log_neighbor_and_route_tables(uint8_t param)
         nbrs[count++] = nbr;
     }
 
+    uint32_t fc = esp_zb_nwk_get_frame_counter();
     if (count == 0) {
-        ESP_LOGI(TAG, "Neighbors (0)");
+        ESP_LOGI(TAG, "Neighbors (0, fc=%" PRIu32 ")", fc);
     } else if (count <= 4) {
         char line[256];
         size_t off = 0;
@@ -116,9 +166,9 @@ static void log_neighbor_and_route_tables(uint8_t param)
             }
             off += (size_t)n;
         }
-        ESP_LOGI(TAG, "Neighbors (%u): %s", (unsigned int)count, line);
+        ESP_LOGI(TAG, "Neighbors (%u, fc=%" PRIu32 "): %s", (unsigned int)count, fc, line);
     } else {
-        ESP_LOGI(TAG, "Neighbors (%u):", (unsigned int)count);
+        ESP_LOGI(TAG, "Neighbors (%u, fc=%" PRIu32 "):", (unsigned int)count, fc);
         for (size_t i = 0; i < count; i++) {
             ESP_LOGI(TAG, "  [0x%04x %s lqi=%u rssi=%d cost=%u age=%u]",
                      nbrs[i].short_addr,
@@ -185,7 +235,7 @@ static void log_network_info(const char *prefix)
 
     ESP_LOGI(TAG,
              "%s (PAN ID: 0x%04x, ExtPAN: %02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x, "
-             "Channel: %u, Short: 0x%04x, IEEE: %02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x)",
+             "Channel: %u, Short: 0x%04x, IEEE: %02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x, FC: %" PRIu32 ")",
              prefix,
              esp_zb_get_pan_id(),
              ext_pan_id[7], ext_pan_id[6], ext_pan_id[5], ext_pan_id[4],
@@ -193,7 +243,8 @@ static void log_network_info(const char *prefix)
              esp_zb_get_current_channel(),
              esp_zb_get_short_address(),
              ieee_addr[7], ieee_addr[6], ieee_addr[5], ieee_addr[4],
-             ieee_addr[3], ieee_addr[2], ieee_addr[1], ieee_addr[0]);
+             ieee_addr[3], ieee_addr[2], ieee_addr[1], ieee_addr[0],
+             esp_zb_nwk_get_frame_counter());
 }
 
 static esp_zb_ep_list_t *create_router_endpoints(void)
@@ -334,9 +385,21 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal_struct)
         const esp_zb_zdo_signal_nwk_status_indication_params_t *nwk =
             (const esp_zb_zdo_signal_nwk_status_indication_params_t *)esp_zb_app_signal_get_params(p_sg_p);
         if (nwk) {
+            uint32_t local_fc = esp_zb_nwk_get_frame_counter();
             ESP_LOGW(TAG,
-                     "NLME status indication (nwk_status: 0x%02x, nwk_addr: 0x%04x, unknown_cmd: 0x%02x, status: %s)",
-                     nwk->status, nwk->network_addr, nwk->unknown_command_id, esp_err_to_name(err_status));
+                     "NLME status indication (%s [0x%02x], nwk_addr: 0x%04x, unknown_cmd: 0x%02x, local_fc: %" PRIu32 ", status: %s)",
+                     nwk_status_to_str(nwk->status), nwk->status, nwk->network_addr,
+                     nwk->unknown_command_id, local_fc, esp_err_to_name(err_status));
+            if (nwk->status == ESP_ZB_NWK_COMMAND_STATUS_BAD_FRAME_COUNTER) {
+                tunnel_peer_identity_t peer;
+                if (tunnel_get_last_peer_identity(&peer) &&
+                    peer.short_addr_set && nwk->network_addr == peer.short_addr) {
+                    ESP_LOGE(TAG,
+                             "Tunnel peer 0x%04x frames are being rejected for BAD_FRAME_COUNTER "
+                             "(peer outgoing NWK frame counter is behind our cached incoming counter)",
+                             peer.short_addr);
+                }
+            }
         } else {
             ESP_LOGW(TAG, "NLME status indication (no params, status: %s)", esp_err_to_name(err_status));
         }

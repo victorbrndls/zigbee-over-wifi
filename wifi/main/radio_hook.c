@@ -21,7 +21,7 @@
 #include "zrel_config.h"
 
 #define BCAST_DEDUP_SIZE        64U
-#define BCAST_DEDUP_WINDOW_US   500000LL
+#define BCAST_DEDUP_WINDOW_US   2000000LL
 #define VRX_MAX_BATCH           8
 #define TX_IN_FLIGHT_TIMEOUT_US 2000000LL
 
@@ -92,11 +92,21 @@ typedef struct {
     uint8_t src_ext[8];
     bool has_mac_cmd;
     uint8_t mac_cmd;
+    bool has_nwk_fc;
+    uint32_t nwk_fc;
 } mac_hdr_info_t;
 
 static inline uint16_t read_le16(const uint8_t *p)
 {
     return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static inline uint32_t read_le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] |
+           ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
 }
 
 static uint16_t ieee802154_crc16(const uint8_t *data, size_t len)
@@ -218,6 +228,35 @@ static bool parse_mac_header(const uint8_t *frame, mac_hdr_info_t *info)
     if (info->frame_type == 3 && !info->sec_enabled && pos < psdu_len) {
         info->has_mac_cmd = true;
         info->mac_cmd = psdu[pos];
+    } else if (info->frame_type == 1 && !info->sec_enabled && psdu_len >= (uint8_t)(pos + 10U)) {
+        const uint8_t *nwk = psdu + pos;
+        size_t nwk_len = (size_t)(psdu_len - pos - 2U); /* Exclude 2-byte MAC FCS. */
+        if (nwk_len >= 8U) {
+            uint16_t nwk_fcf = read_le16(nwk);
+            if (((nwk_fcf >> 2) & 0x0FU) == 2U && (nwk_fcf & 0x0200U) != 0U) {
+                size_t noff = 8U;
+                if ((nwk_fcf & 0x0800U) != 0U) {
+                    noff += 8U;
+                }
+                if ((nwk_fcf & 0x1000U) != 0U) {
+                    noff += 8U;
+                }
+                if ((nwk_fcf & 0x2000U) != 0U) {
+                    noff += 1U;
+                }
+                if ((nwk_fcf & 0x0400U) != 0U) {
+                    if (noff < nwk_len) {
+                        noff += 2U + 2U * (size_t)nwk[noff];
+                    } else {
+                        noff = nwk_len;
+                    }
+                }
+                if (noff + 5U <= nwk_len) {
+                    info->has_nwk_fc = true;
+                    info->nwk_fc = read_le32(&nwk[noff + 1U]);
+                }
+            }
+        }
     }
 
     info->valid = true;
@@ -328,6 +367,9 @@ static void format_mac_summary(const uint8_t *frame, char *out, size_t out_len)
         snprintf(out, out_len, "type=%s(%s:0x%02x) seq=%u ack=%u dst=%s src=%s",
                  mac_type_str(hdr.frame_type), mac_cmd_str(hdr.mac_cmd), hdr.mac_cmd,
                  hdr.seq, hdr.ack_req ? 1U : 0U, dst, src);
+    } else if (hdr.has_nwk_fc) {
+        snprintf(out, out_len, "type=%s seq=%u ack=%u dst=%s src=%s nwk_fc=%" PRIu32,
+                 mac_type_str(hdr.frame_type), hdr.seq, hdr.ack_req ? 1U : 0U, dst, src, hdr.nwk_fc);
     } else {
         snprintf(out, out_len, "type=%s seq=%u ack=%u dst=%s src=%s",
                  mac_type_str(hdr.frame_type), hdr.seq, hdr.ack_req ? 1U : 0U, dst, src);
@@ -402,7 +444,7 @@ static void hook_receive_done(const uint8_t *frame, esp_ieee802154_frame_info_t 
     portEXIT_CRITICAL(&s_state_lock);
 
 #if ZREL_RADIO_HOOK_TRACE
-    char summary[96];
+    char summary[128];
     uint8_t len = frame ? frame[0] : 0;
     int rssi = frame_info ? frame_info->rssi : 0;
     unsigned int lqi = frame_info ? frame_info->lqi : 0;
@@ -827,7 +869,7 @@ esp_err_t __wrap_esp_radio_spinel_transmit(uint8_t *frame, uint8_t channel, bool
             portEXIT_CRITICAL(&s_state_lock);
 
 #if ZREL_RADIO_HOOK_TRACE
-            char summary[96];
+            char summary[128];
             format_mac_summary(frame, summary, sizeof(summary));
             ESP_LOGI(TAG, "VTX ch=%u len=%u queued=%s %s",
                      channel, frame[0], esp_err_to_name(qerr), summary);
@@ -836,55 +878,60 @@ esp_err_t __wrap_esp_radio_spinel_transmit(uint8_t *frame, uint8_t channel, bool
             return ESP_OK;
         }
 
-        bool mirrored = false;
-        esp_err_t mirror_err = ESP_ERR_INVALID_STATE;
-        if (peer.online && local_joined && parsed &&
+        bool should_mirror = false;
+        tunnel_zigbee_frame_t mirror_tframe;
+        if (peer.online && same_pan_peer && parsed &&
             hdr.frame_type == 1 && hdr.dst_mode == 2 &&
             hdr.dst_short == 0xFFFFU && hdr.dst_pan == local.pan_id &&
             (peer.channel == 0 || peer.channel == channel) &&
-            frame[0] >= 5U && frame[0] <= TUNNEL_MAX_PSDU_LEN) {
-            tunnel_zigbee_frame_t tframe;
-            if (build_tunnel_frame_from_psdu(frame, channel, &tframe)) {
-                mirror_err = tunnel_enqueue_tx_frame(&tframe);
-                mirrored = true;
-            }
+            frame[0] >= 5U && frame[0] <= TUNNEL_MAX_PSDU_LEN &&
+            build_tunnel_frame_from_psdu(frame, channel, &mirror_tframe)) {
+            should_mirror = true;
         }
 
         int64_t tx_now_us = esp_timer_get_time();
         portENTER_CRITICAL(&s_state_lock);
         s_state.tx_count++;
-        if (mirrored && mirror_err == ESP_OK) {
-            s_state.tx_bcast_mirrored++;
-        }
         s_tx_in_flight = true;
         s_tx_start_us = tx_now_us;
         s_tx_channel = channel;
         s_deferred_rx = false;
         portEXIT_CRITICAL(&s_state_lock);
 
+        esp_err_t err = __real_esp_radio_spinel_transmit(frame, channel, cca, idx);
+        if (err == ESP_OK) {
+            esp_err_t mirror_err = ESP_ERR_INVALID_STATE;
+            if (should_mirror) {
+                mirror_err = tunnel_enqueue_tx_frame(&mirror_tframe);
+                if (mirror_err == ESP_OK) {
+                    portENTER_CRITICAL(&s_state_lock);
+                    s_state.tx_bcast_mirrored++;
+                    portEXIT_CRITICAL(&s_state_lock);
+                }
+            }
 #if ZREL_RADIO_HOOK_TRACE
-        char summary[96];
-        uint8_t len = frame ? frame[0] : 0;
-        format_mac_summary(frame, summary, sizeof(summary));
-        if (mirrored) {
-            ESP_LOGI(TAG, "TX+MIRROR(%s) ch=%u len=%u cca=%d %s",
-                     esp_err_to_name(mirror_err), channel, len, cca ? 1 : 0, summary);
-        } else {
-            ESP_LOGI(TAG, "TX ch=%u len=%u cca=%d %s", channel, len, cca ? 1 : 0, summary);
-        }
+            char summary[128];
+            uint8_t len = frame ? frame[0] : 0;
+            format_mac_summary(frame, summary, sizeof(summary));
+            if (should_mirror) {
+                ESP_LOGI(TAG, "TX+MIRROR(%s) ch=%u len=%u cca=%d %s",
+                         esp_err_to_name(mirror_err), channel, len, cca ? 1 : 0, summary);
+            } else {
+                ESP_LOGI(TAG, "TX ch=%u len=%u cca=%d %s", channel, len, cca ? 1 : 0, summary);
+            }
 #endif
+        } else {
+            portENTER_CRITICAL(&s_state_lock);
+            s_tx_in_flight = false;
+            s_tx_start_us = 0;
+            s_deferred_rx = false;
+            portEXIT_CRITICAL(&s_state_lock);
+            ESP_LOGW(TAG, "TX submit failed (ch=%u): %s", channel, esp_err_to_name(err));
+        }
+        return err;
     }
 
-    esp_err_t err = __real_esp_radio_spinel_transmit(frame, channel, cca, idx);
-    if (idx == ESP_RADIO_SPINEL_ZIGBEE && err != ESP_OK) {
-        portENTER_CRITICAL(&s_state_lock);
-        s_tx_in_flight = false;
-        s_tx_start_us = 0;
-        s_deferred_rx = false;
-        portEXIT_CRITICAL(&s_state_lock);
-        ESP_LOGW(TAG, "TX submit failed (ch=%u): %s", channel, esp_err_to_name(err));
-    }
-    return err;
+    return __real_esp_radio_spinel_transmit(frame, channel, cca, idx);
 }
 
 static void deliver_pending_virtual_tx(void)
@@ -1017,10 +1064,16 @@ static void drain_tunneled_rx(void)
         bool joined = local.pan_id_set && local.pan_id != 0xFFFFU;
         bool ch_ok = (tframe.channel == 0 || local.channel == 0 || tframe.channel == local.channel);
         bool pan_ok = (hdr.dst_mode == 0 || hdr.dst_pan == local.pan_id || hdr.dst_pan == 0xFFFFU);
+        bool dst_ok = true;
+        if (hdr.dst_mode == 2 && hdr.dst_short != 0xFFFFU) {
+            dst_ok = local.short_addr_set && (hdr.dst_short == local.short_addr);
+        } else if (hdr.dst_mode == 3) {
+            dst_ok = local.ext_addr_set && (memcmp(hdr.dst_ext, local.ext_addr, 8) == 0);
+        }
         bool self_src = (hdr.src_mode == 2 && local.short_addr_set && hdr.src_short == local.short_addr) ||
                         (hdr.src_mode == 3 && local.ext_addr_set && memcmp(hdr.src_ext, local.ext_addr, 8) == 0);
 
-        if (!joined || !ch_ok || hdr.frame_type == 2 || !pan_ok || self_src) {
+        if (!joined || !ch_ok || hdr.frame_type == 2 || !pan_ok || !dst_ok || self_src) {
             portENTER_CRITICAL(&s_state_lock);
             s_state.vrx_dropped++;
             portEXIT_CRITICAL(&s_state_lock);
@@ -1030,7 +1083,7 @@ static void drain_tunneled_rx(void)
         int64_t now_us = esp_timer_get_time();
         if (is_dup_broadcast_and_record(&hdr, tframe.psdu_len, now_us)) {
             portENTER_CRITICAL(&s_state_lock);
-            s_state.vrx_dropped++;
+            s_state.vrx_bcast_dedup++;
             portEXIT_CRITICAL(&s_state_lock);
             continue;
         }

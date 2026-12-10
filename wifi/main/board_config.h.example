@@ -48,7 +48,7 @@
 
 /* Tunnel transport & keepalive */
 #define ZREL_TUNNEL_TLS_PSK              true
-#define ZREL_TUNNEL_HANDSHAKE_TIMEOUT_MS 3000
+#define ZREL_TUNNEL_HANDSHAKE_TIMEOUT_MS 5000
 #define ZREL_TUNNEL_KEEPALIVE_MS         5000
 #define ZREL_TUNNEL_TIMEOUT_MS           15000
 #define ZREL_TUNNEL_QUEUE_DEPTH          16
