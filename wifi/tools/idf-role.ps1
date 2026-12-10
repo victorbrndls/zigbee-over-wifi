@@ -11,7 +11,7 @@ $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path $PSScriptRoot -Parent
 $buildDir = (Join-Path $projectRoot "build-$Role").Replace('\', '/')
 $sdkconfigPath = "$buildDir/sdkconfig"
-$defaults = "sdkconfig.defaults;sdkconfig.defaults.$Role"
+$roleOverride = if ($Role -eq 'server') { 1 } else { 2 }
 
-& (Join-Path $PSScriptRoot 'idf.ps1') -B $buildDir "-DSDKCONFIG_DEFAULTS=$defaults" "-DSDKCONFIG=$sdkconfigPath" @IdfArgs
+& (Join-Path $PSScriptRoot 'idf.ps1') -B $buildDir '-DSDKCONFIG_DEFAULTS=sdkconfig.defaults' "-DSDKCONFIG=$sdkconfigPath" "-DZREL_ROLE_OVERRIDE=$roleOverride" @IdfArgs
 exit $LASTEXITCODE

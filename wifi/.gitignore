@@ -5,6 +5,7 @@
 /sdkconfig
 /sdkconfig.old
 /main/wifi_secrets.h
+/main/board_config.h
 /.idf-env*
 /tools/__pycache__/
 *.log

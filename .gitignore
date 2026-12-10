@@ -9,6 +9,7 @@ sdkconfig.old
 
 # Secrets and local environment files
 *_secrets.h
+board_config.h
 .env
 .env.*
 

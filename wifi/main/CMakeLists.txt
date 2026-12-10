@@ -16,3 +16,7 @@ target_link_libraries(${COMPONENT_LIB} INTERFACE
     -Wl,--wrap=esp_radio_spinel_radio_update
     -Wl,--wrap=esp_radio_spinel_radio_process
 )
+
+if(DEFINED ZREL_ROLE_OVERRIDE)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE ZREL_ROLE_OVERRIDE=${ZREL_ROLE_OVERRIDE})
+endif()

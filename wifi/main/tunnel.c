@@ -29,13 +29,9 @@
 #include "freertos/task.h"
 #include "ota.h"
 #include "radio_hook.h"
-#include "sdkconfig.h"
+#include "zrel_config.h"
 
-#if !CONFIG_ZREL_TUNNEL_ROLE_DISABLED
-#include "wifi_secrets.h"
-#endif
-
-#if CONFIG_ZREL_TUNNEL_TLS_PSK
+#if ZREL_TUNNEL_TLS_PSK && !ZREL_ACTIVE_ROLE_DISABLED
 #include "mbedtls/ctr_drbg.h"
 #include "mbedtls/entropy.h"
 #include "mbedtls/error.h"
@@ -44,15 +40,7 @@
 #include "mbedtls/ssl_ciphersuites.h"
 
 #if !defined(MBEDTLS_SSL_HANDSHAKE_WITH_PSK_ENABLED)
-#error "mbedTLS PSK support must be enabled for CONFIG_ZREL_TUNNEL_TLS_PSK"
-#endif
-
-#ifndef ZREL_TUNNEL_PSK_ID
-#define ZREL_TUNNEL_PSK_ID "zrel-v1"
-#endif
-
-#ifndef ZREL_TUNNEL_PSK
-#error "ZREL_TUNNEL_PSK must be defined as a hex string in wifi_secrets.h when CONFIG_ZREL_TUNNEL_TLS_PSK is enabled"
+#error "mbedTLS PSK support must be enabled for ZREL_TUNNEL_TLS_PSK"
 #endif
 
 _Static_assert(sizeof(ZREL_TUNNEL_PSK) >= 33 && sizeof(ZREL_TUNNEL_PSK) <= 129 &&
@@ -65,11 +53,11 @@ _Static_assert(sizeof(ZREL_TUNNEL_PSK_ID) >= 2 && sizeof(ZREL_TUNNEL_PSK_ID) <= 
       (defined(MBEDTLS_KEY_EXCHANGE_PSK_ENABLED) && defined(MBEDTLS_GCM_C)))
 #error "No supported TLS-PSK AEAD ciphersuite enabled in mbedTLS configuration"
 #endif
-#endif /* CONFIG_ZREL_TUNNEL_TLS_PSK */
+#endif /* ZREL_TUNNEL_TLS_PSK && !ZREL_ACTIVE_ROLE_DISABLED */
 
 static const char *TAG = "zrel_tunnel";
 
-#if !CONFIG_ZREL_TUNNEL_ROLE_DISABLED
+#if !ZREL_ACTIVE_ROLE_DISABLED
 
 #define TUNNEL_MAGIC_0               0x5AU /* 'Z' */
 #define TUNNEL_MAGIC_1               0x52U /* 'R' */
@@ -100,8 +88,8 @@ static const char *TAG = "zrel_tunnel";
 #define TUNNEL_TASK_PRIORITY         4
 #define TUNNEL_HELLO_DEBOUNCE_US     500000LL
 
-#if CONFIG_ZREL_TUNNEL_TLS_PSK
-#if CONFIG_ZREL_TUNNEL_ROLE_SERVER
+#if ZREL_TUNNEL_TLS_PSK
+#if ZREL_ACTIVE_ROLE_SERVER
 #define TUNNEL_MAX_PENDING 2
 #else
 #define TUNNEL_MAX_PENDING 1
@@ -131,7 +119,7 @@ typedef struct {
     int fd;
     char ip[INET_ADDRSTRLEN];
     uint16_t port;
-#if CONFIG_ZREL_TUNNEL_TLS_PSK
+#if ZREL_TUNNEL_TLS_PSK
     mbedtls_ssl_context ssl;
     bool tls_want_read;
     bool tls_want_write;
@@ -141,7 +129,7 @@ typedef struct {
 #endif
 } tunnel_conn_t;
 
-#if CONFIG_ZREL_TUNNEL_TLS_PSK
+#if ZREL_TUNNEL_TLS_PSK
 typedef struct {
     mbedtls_entropy_context entropy;
     mbedtls_ctr_drbg_context ctr_drbg;
@@ -159,7 +147,7 @@ typedef struct {
     int connecting_fd;
     char connect_ip[INET_ADDRSTRLEN];
     uint16_t connect_port;
-#if CONFIG_ZREL_TUNNEL_TLS_PSK
+#if ZREL_TUNNEL_TLS_PSK
     tunnel_tls_shared_t tls;
     tunnel_conn_t *pending[TUNNEL_MAX_PENDING];
 #endif
@@ -184,13 +172,13 @@ typedef struct {
     int64_t last_ping_tx_us;
     int64_t connect_start_us;
     int64_t next_connect_us;
-#if CONFIG_ZREL_TUNNEL_ROLE_CLIENT
+#if ZREL_ACTIVE_ROLE_CLIENT
     uint32_t reconnect_backoff_ms;
 #endif
     int64_t last_stats_us;
     bool ever_connected;
     bool empty_host_warned;
-#if CONFIG_ZREL_TUNNEL_ROLE_CLIENT
+#if ZREL_ACTIVE_ROLE_CLIENT
     ota_writer_t ota_writer;
     bool ota_session_active;
     bool ota_failed_session;
@@ -206,7 +194,7 @@ typedef struct {
 #endif
 } tunnel_ctx_t;
 
-#if CONFIG_ZREL_TUNNEL_ROLE_SERVER
+#if ZREL_ACTIVE_ROLE_SERVER
 typedef struct {
     bool pending;
     tunnel_msg_type_t type;
@@ -246,7 +234,7 @@ static tunnel_stats_t s_stats = {
 static tunnel_rx_notify_cb_t s_rx_notify_cb;
 static void *s_rx_notify_ctx;
 
-#if CONFIG_ZREL_TUNNEL_ROLE_SERVER
+#if ZREL_ACTIVE_ROLE_SERVER
 static tunnel_ota_tx_req_t s_ota_tx_req;
 static tunnel_ota_rx_ack_t s_ota_rx_ack;
 static SemaphoreHandle_t s_ota_tx_queued_sem;
@@ -254,7 +242,7 @@ static SemaphoreHandle_t s_ota_ack_sem;
 static uint16_t s_next_ota_session_id = 1;
 #endif
 
-#if CONFIG_ZREL_TUNNEL_TLS_PSK
+#if ZREL_TUNNEL_TLS_PSK
 static const int s_tls_ciphersuites[] = {
 #if defined(MBEDTLS_KEY_EXCHANGE_ECDHE_PSK_ENABLED) && defined(MBEDTLS_CHACHAPOLY_C)
     MBEDTLS_TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256,
@@ -295,7 +283,7 @@ static inline void write_le32(uint8_t *p, uint32_t v)
 
 static const char *role_str(void)
 {
-#if CONFIG_ZREL_TUNNEL_ROLE_SERVER
+#if ZREL_ACTIVE_ROLE_SERVER
     return "server";
 #else
     return "client";
@@ -304,39 +292,19 @@ static const char *role_str(void)
 
 static uint16_t get_effective_port(void)
 {
-#if CONFIG_ZREL_TUNNEL_ROLE_SERVER
-#ifdef ZREL_TUNNEL_SERVER_PORT
-    return (uint16_t)ZREL_TUNNEL_SERVER_PORT;
-#else
-    return (uint16_t)CONFIG_ZREL_TUNNEL_PORT;
-#endif
-#else
-#ifdef ZREL_TUNNEL_CLIENT_PORT
-    return (uint16_t)ZREL_TUNNEL_CLIENT_PORT;
-#else
-    return (uint16_t)CONFIG_ZREL_TUNNEL_PORT;
-#endif
-#endif
+    return (uint16_t)ZREL_ACTIVE_TUNNEL_PORT;
 }
 
-#if CONFIG_ZREL_TUNNEL_ROLE_CLIENT
+#if ZREL_ACTIVE_ROLE_CLIENT
 static const char *get_client_server_host(void)
 {
-    const char *cfg = CONFIG_ZREL_TUNNEL_SERVER_HOST;
-    if (cfg && cfg[0] != '\0') {
-        return cfg;
-    }
-#ifdef ZREL_TUNNEL_SERVER_HOST
-    return ZREL_TUNNEL_SERVER_HOST;
-#else
-    return "";
-#endif
+    return ZREL_ACTIVE_SERVER_HOST;
 }
 #endif
 
 static bool tunnel_server_has_ota_tx_pending(void)
 {
-#if CONFIG_ZREL_TUNNEL_ROLE_SERVER
+#if ZREL_ACTIVE_ROLE_SERVER
     if (!s_mutex) {
         return false;
     }
@@ -351,8 +319,8 @@ static bool tunnel_server_has_ota_tx_pending(void)
 
 static int64_t get_effective_timeout_us(void)
 {
-    int64_t keepalive_us = (int64_t)CONFIG_ZREL_TUNNEL_KEEPALIVE_MS * 1000LL;
-    int64_t timeout_us = (int64_t)CONFIG_ZREL_TUNNEL_TIMEOUT_MS * 1000LL;
+    int64_t keepalive_us = (int64_t)ZREL_TUNNEL_KEEPALIVE_MS * 1000LL;
+    int64_t timeout_us = (int64_t)ZREL_TUNNEL_TIMEOUT_MS * 1000LL;
     return (timeout_us >= 2LL * keepalive_us) ? timeout_us : (2LL * keepalive_us);
 }
 
@@ -413,7 +381,7 @@ static void configure_connected_socket(int fd)
     (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &keepcnt, sizeof(keepcnt));
 }
 
-#if CONFIG_ZREL_TUNNEL_TLS_PSK
+#if ZREL_TUNNEL_TLS_PSK
 static int decode_hex_nibble(char c)
 {
     if (c >= '0' && c <= '9') {
@@ -446,7 +414,7 @@ static bool decode_hex_psk(const char *hex, uint8_t *out, size_t max_out, size_t
     return true;
 }
 
-#if CONFIG_ZREL_TUNNEL_ROLE_SERVER
+#if ZREL_ACTIVE_ROLE_SERVER
 static bool ct_equal(const uint8_t *a, size_t a_len, const uint8_t *b, size_t b_len)
 {
     uint8_t diff = (uint8_t)(a_len != b_len);
@@ -470,7 +438,7 @@ static int tls_server_psk_cb(void *p_psk, mbedtls_ssl_context *ssl,
     }
     return mbedtls_ssl_set_hs_psk(ssl, tls->psk, tls->psk_len);
 }
-#endif /* CONFIG_ZREL_TUNNEL_ROLE_SERVER */
+#endif /* ZREL_ACTIVE_ROLE_SERVER */
 
 static int tls_bio_send(void *ctx, const unsigned char *buf, size_t len)
 {
@@ -537,7 +505,7 @@ static esp_err_t init_tls_shared(tunnel_tls_shared_t *tls)
         return ESP_FAIL;
     }
 
-#if CONFIG_ZREL_TUNNEL_ROLE_SERVER
+#if ZREL_ACTIVE_ROLE_SERVER
     const int endpoint = MBEDTLS_SSL_IS_SERVER;
 #else
     const int endpoint = MBEDTLS_SSL_IS_CLIENT;
@@ -557,11 +525,11 @@ static esp_err_t init_tls_shared(tunnel_tls_shared_t *tls)
 #if defined(MBEDTLS_SSL_RENEGOTIATION)
     mbedtls_ssl_conf_renegotiation(&tls->ssl_conf, MBEDTLS_SSL_RENEGOTIATION_DISABLED);
 #endif
-#if defined(MBEDTLS_SSL_SESSION_TICKETS) && defined(MBEDTLS_SSL_CLI_C) && CONFIG_ZREL_TUNNEL_ROLE_CLIENT
+#if defined(MBEDTLS_SSL_SESSION_TICKETS) && defined(MBEDTLS_SSL_CLI_C) && ZREL_ACTIVE_ROLE_CLIENT
     mbedtls_ssl_conf_session_tickets(&tls->ssl_conf, MBEDTLS_SSL_SESSION_TICKETS_DISABLED);
 #endif
 
-#if CONFIG_ZREL_TUNNEL_ROLE_SERVER
+#if ZREL_ACTIVE_ROLE_SERVER
     mbedtls_ssl_conf_psk_cb(&tls->ssl_conf, tls_server_psk_cb, tls);
 #else
     rc = mbedtls_ssl_conf_psk(&tls->ssl_conf, tls->psk, tls->psk_len,
@@ -576,14 +544,14 @@ static esp_err_t init_tls_shared(tunnel_tls_shared_t *tls)
              tls->psk_id, (unsigned)tls->psk_len);
     return ESP_OK;
 }
-#endif /* CONFIG_ZREL_TUNNEL_TLS_PSK */
+#endif /* ZREL_TUNNEL_TLS_PSK */
 
 static void conn_destroy(tunnel_conn_t *conn, bool send_close_notify)
 {
     if (!conn) {
         return;
     }
-#if CONFIG_ZREL_TUNNEL_TLS_PSK
+#if ZREL_TUNNEL_TLS_PSK
     if (send_close_notify && conn->fd >= 0) {
         (void)mbedtls_ssl_close_notify(&conn->ssl);
     }
@@ -614,7 +582,7 @@ static tunnel_conn_t *conn_create(tunnel_ctx_t *ctx, int fd, const char *ip_str,
     snprintf(conn->ip, sizeof(conn->ip), "%s", ip_str ? ip_str : "?");
     conn->port = port;
 
-#if CONFIG_ZREL_TUNNEL_TLS_PSK
+#if ZREL_TUNNEL_TLS_PSK
     mbedtls_ssl_init(&conn->ssl);
     int rc = mbedtls_ssl_setup(&conn->ssl, &ctx->tls.ssl_conf);
     if (rc != 0) {
@@ -639,7 +607,7 @@ static tunnel_conn_t *conn_create(tunnel_ctx_t *ctx, int fd, const char *ip_str,
 /* Returns >0 bytes read, 0 on clean EOF, -2 on would-block, -1 on fatal error. */
 static int conn_read(tunnel_conn_t *conn, uint8_t *buf, size_t len)
 {
-#if CONFIG_ZREL_TUNNEL_TLS_PSK
+#if ZREL_TUNNEL_TLS_PSK
     int rc = mbedtls_ssl_read(&conn->ssl, buf, len);
     if (rc > 0) {
         conn->tls_read_wants_write = false;
@@ -684,7 +652,7 @@ static int conn_read(tunnel_conn_t *conn, uint8_t *buf, size_t len)
 /* Returns >0 bytes written, 0 on clean close, -2 on would-block, -1 on fatal error. */
 static int conn_write(tunnel_conn_t *conn, const uint8_t *buf, size_t len)
 {
-#if CONFIG_ZREL_TUNNEL_TLS_PSK
+#if ZREL_TUNNEL_TLS_PSK
     int rc = mbedtls_ssl_write(&conn->ssl, buf, len);
     if (rc > 0) {
         conn->tls_want_write = false;
@@ -729,7 +697,7 @@ static int conn_write(tunnel_conn_t *conn, const uint8_t *buf, size_t len)
 
 static bool conn_wants_write(const tunnel_conn_t *conn)
 {
-#if CONFIG_ZREL_TUNNEL_TLS_PSK
+#if ZREL_TUNNEL_TLS_PSK
     return conn && (conn->tls_want_write || conn->tls_read_wants_write);
 #else
     (void)conn;
@@ -739,7 +707,7 @@ static bool conn_wants_write(const tunnel_conn_t *conn)
 
 static bool conn_read_wants_write(const tunnel_conn_t *conn)
 {
-#if CONFIG_ZREL_TUNNEL_TLS_PSK
+#if ZREL_TUNNEL_TLS_PSK
     return conn && conn->tls_read_wants_write;
 #else
     (void)conn;
@@ -749,7 +717,7 @@ static bool conn_read_wants_write(const tunnel_conn_t *conn)
 
 static bool conn_write_wants_read(const tunnel_conn_t *conn)
 {
-#if CONFIG_ZREL_TUNNEL_TLS_PSK
+#if ZREL_TUNNEL_TLS_PSK
     return conn && conn->tls_write_wants_read;
 #else
     (void)conn;
@@ -759,7 +727,7 @@ static bool conn_write_wants_read(const tunnel_conn_t *conn)
 
 static const char *conn_cipher_str(const tunnel_conn_t *conn)
 {
-#if CONFIG_ZREL_TUNNEL_TLS_PSK
+#if ZREL_TUNNEL_TLS_PSK
     const char *cs = conn ? mbedtls_ssl_get_ciphersuite(&conn->ssl) : NULL;
     return cs ? cs : "tls";
 #else
@@ -794,7 +762,7 @@ static void drain_queues_locked(uint32_t *out_tx_dropped, uint32_t *out_rx_dropp
     }
 }
 
-#if CONFIG_ZREL_TUNNEL_ROLE_CLIENT
+#if ZREL_ACTIVE_ROLE_CLIENT
 static void reset_client_backoff(tunnel_ctx_t *ctx)
 {
     ctx->reconnect_backoff_ms = 0;
@@ -802,9 +770,9 @@ static void reset_client_backoff(tunnel_ctx_t *ctx)
 
 static uint32_t schedule_client_reconnect(tunnel_ctx_t *ctx, int64_t now_us)
 {
-    uint32_t base_ms = (uint32_t)CONFIG_ZREL_TUNNEL_RECONNECT_MS;
-    uint32_t max_ms = ((uint32_t)CONFIG_ZREL_TUNNEL_RECONNECT_MAX_MS > base_ms)
-                          ? (uint32_t)CONFIG_ZREL_TUNNEL_RECONNECT_MAX_MS
+    uint32_t base_ms = (uint32_t)ZREL_CLIENT_RECONNECT_MS;
+    uint32_t max_ms = ((uint32_t)ZREL_CLIENT_RECONNECT_MAX_MS > base_ms)
+                          ? (uint32_t)ZREL_CLIENT_RECONNECT_MAX_MS
                           : base_ms;
     uint32_t cur_ms = (ctx->reconnect_backoff_ms >= base_ms) ? ctx->reconnect_backoff_ms : base_ms;
     if (cur_ms > max_ms) {
@@ -818,7 +786,7 @@ static uint32_t schedule_client_reconnect(tunnel_ctx_t *ctx, int64_t now_us)
     ctx->reconnect_backoff_ms = (cur_ms >= max_ms / 2U) ? max_ms : (cur_ms * 2U);
     return delay_ms;
 }
-#endif /* CONFIG_ZREL_TUNNEL_ROLE_CLIENT */
+#endif /* ZREL_ACTIVE_ROLE_CLIENT */
 
 static void disconnect_peer(tunnel_ctx_t *ctx, const char *reason, bool graceful)
 {
@@ -844,13 +812,13 @@ static void disconnect_peer(tunnel_ctx_t *ctx, const char *reason, bool graceful
     drain_queues_locked(&tx_dropped, &rx_dropped);
     uint32_t total_tx_drop = s_stats.dropped_tx_frames;
     uint32_t total_rx_drop = s_stats.dropped_rx_frames;
-#if CONFIG_ZREL_TUNNEL_ROLE_SERVER
+#if ZREL_ACTIVE_ROLE_SERVER
     s_ota_tx_req.pending = false;
     s_ota_rx_ack.valid = false;
 #endif
     xSemaphoreGive(s_mutex);
 
-#if CONFIG_ZREL_TUNNEL_ROLE_SERVER
+#if ZREL_ACTIVE_ROLE_SERVER
     if (s_ota_tx_queued_sem) {
         (void)xSemaphoreGive(s_ota_tx_queued_sem);
     }
@@ -859,7 +827,7 @@ static void disconnect_peer(tunnel_ctx_t *ctx, const char *reason, bool graceful
     }
 #endif
 
-#if CONFIG_ZREL_TUNNEL_ROLE_CLIENT
+#if ZREL_ACTIVE_ROLE_CLIENT
     if (ctx->ota_session_active) {
         ota_writer_abort(&ctx->ota_writer);
         ctx->ota_session_active = false;
@@ -894,7 +862,7 @@ static void disconnect_peer(tunnel_ctx_t *ctx, const char *reason, bool graceful
                  total_tx_drop,
                  total_rx_drop);
     }
-#if CONFIG_ZREL_TUNNEL_ROLE_CLIENT
+#if ZREL_ACTIVE_ROLE_CLIENT
     (void)schedule_client_reconnect(ctx, esp_timer_get_time());
 #endif
 }
@@ -906,13 +874,13 @@ static void on_peer_connected(tunnel_ctx_t *ctx, tunnel_conn_t *conn)
     int64_t now_us = esp_timer_get_time();
 
     ctx->peer = conn;
-#if CONFIG_ZREL_TUNNEL_TLS_PSK
+#if ZREL_TUNNEL_TLS_PSK
     conn->tls_want_read = true;
     conn->tls_want_write = false;
     conn->tls_read_wants_write = false;
     conn->tls_write_wants_read = false;
 #endif
-#if CONFIG_ZREL_TUNNEL_ROLE_CLIENT
+#if ZREL_ACTIVE_ROLE_CLIENT
     reset_client_backoff(ctx);
 #endif
     ctx->rx_have = 0;
@@ -925,7 +893,7 @@ static void on_peer_connected(tunnel_ctx_t *ctx, tunnel_conn_t *conn)
     ctx->last_rx_us = now_us;
     ctx->last_ping_tx_us = now_us;
     ctx->last_hello_tx_us = 0;
-#if CONFIG_ZREL_TUNNEL_ROLE_CLIENT
+#if ZREL_ACTIVE_ROLE_CLIENT
     if (ctx->ota_session_active) {
         ota_writer_abort(&ctx->ota_writer);
         ctx->ota_session_active = false;
@@ -946,7 +914,7 @@ static void on_peer_connected(tunnel_ctx_t *ctx, tunnel_conn_t *conn)
     s_last_peer.online = true;
     memset(&s_peer_fw_info, 0, sizeof(s_peer_fw_info));
     s_stats.last_rtt_ms = -1;
-#if CONFIG_ZREL_TUNNEL_ROLE_SERVER
+#if ZREL_ACTIVE_ROLE_SERVER
     s_ota_tx_req.pending = false;
     s_ota_rx_ack.valid = false;
 #endif
@@ -962,7 +930,7 @@ static void on_peer_connected(tunnel_ctx_t *ctx, tunnel_conn_t *conn)
              role_str(), conn_cipher_str(conn), conn->ip, conn->port, reconnects);
 }
 
-#if CONFIG_ZREL_TUNNEL_TLS_PSK
+#if ZREL_TUNNEL_TLS_PSK
 static void record_tls_rejected(void)
 {
     xSemaphoreTake(s_mutex, portMAX_DELAY);
@@ -978,7 +946,7 @@ static void reject_pending_slot(tunnel_ctx_t *ctx, int slot, int64_t now_us, con
     }
     ctx->pending[slot] = NULL;
 
-#if CONFIG_ZREL_TUNNEL_ROLE_CLIENT
+#if ZREL_ACTIVE_ROLE_CLIENT
     uint32_t retry_ms = schedule_client_reconnect(ctx, now_us);
 #else
     (void)now_us;
@@ -987,7 +955,7 @@ static void reject_pending_slot(tunnel_ctx_t *ctx, int slot, int64_t now_us, con
     if (tls_err != 0) {
         char err_buf[96];
         mbedtls_strerror(tls_err, err_buf, sizeof(err_buf));
-#if CONFIG_ZREL_TUNNEL_ROLE_SERVER
+#if ZREL_ACTIVE_ROLE_SERVER
         ESP_LOGW(TAG, "Rejected unauthenticated peer %s:%u (%s: %s / -0x%04x)",
                  conn->ip, conn->port, reason, err_buf, (unsigned)(-tls_err));
 #else
@@ -995,7 +963,7 @@ static void reject_pending_slot(tunnel_ctx_t *ctx, int slot, int64_t now_us, con
                  conn->ip, conn->port, reason, err_buf, (unsigned)(-tls_err), retry_ms);
 #endif
     } else {
-#if CONFIG_ZREL_TUNNEL_ROLE_SERVER
+#if ZREL_ACTIVE_ROLE_SERVER
         ESP_LOGW(TAG, "Rejected unauthenticated peer %s:%u (%s)",
                  conn->ip, conn->port, reason);
 #else
@@ -1018,7 +986,7 @@ static void destroy_all_pending(tunnel_ctx_t *ctx)
     }
 }
 
-#if CONFIG_ZREL_TUNNEL_ROLE_CLIENT
+#if ZREL_ACTIVE_ROLE_CLIENT
 static bool has_pending_handshakes(const tunnel_ctx_t *ctx)
 {
     for (int i = 0; i < TUNNEL_MAX_PENDING; i++) {
@@ -1040,7 +1008,7 @@ static void step_pending_slot(tunnel_ctx_t *ctx, int slot, int64_t now_us)
     int rc = mbedtls_ssl_handshake(&conn->ssl);
     if (rc == 0) {
         ctx->pending[slot] = NULL;
-#if CONFIG_ZREL_TUNNEL_ROLE_SERVER
+#if ZREL_ACTIVE_ROLE_SERVER
         if (ctx->peer) {
             disconnect_peer(ctx, "replaced by authenticated peer", true);
         }
@@ -1064,7 +1032,7 @@ static void step_pending_slot(tunnel_ctx_t *ctx, int slot, int64_t now_us)
 
 static void check_pending_timeouts(tunnel_ctx_t *ctx, int64_t now_us)
 {
-    const int64_t hs_timeout_us = (int64_t)CONFIG_ZREL_TUNNEL_HANDSHAKE_TIMEOUT_MS * 1000LL;
+    const int64_t hs_timeout_us = (int64_t)ZREL_TUNNEL_HANDSHAKE_TIMEOUT_MS * 1000LL;
     for (int i = 0; i < TUNNEL_MAX_PENDING; i++) {
         tunnel_conn_t *conn = ctx->pending[i];
         if (conn && (now_us - conn->handshake_start_us) >= hs_timeout_us) {
@@ -1072,7 +1040,7 @@ static void check_pending_timeouts(tunnel_ctx_t *ctx, int64_t now_us)
         }
     }
 }
-#endif /* CONFIG_ZREL_TUNNEL_TLS_PSK */
+#endif /* ZREL_TUNNEL_TLS_PSK */
 
 static size_t build_packet_header(uint8_t *dst, tunnel_msg_type_t type, uint16_t payload_len)
 {
@@ -1194,7 +1162,7 @@ static void prepare_peer_info_packet(tunnel_ctx_t *ctx)
     ctx->peer_info_pending = false;
 }
 
-#if CONFIG_ZREL_TUNNEL_ROLE_CLIENT
+#if ZREL_ACTIVE_ROLE_CLIENT
 static tunnel_ota_status_t map_ota_err_to_status(esp_err_t err)
 {
     switch (err) {
@@ -1243,7 +1211,7 @@ static void prepare_ota_ack_packet(tunnel_ctx_t *ctx)
 }
 #endif
 
-#if CONFIG_ZREL_TUNNEL_ROLE_SERVER
+#if ZREL_ACTIVE_ROLE_SERVER
 static bool try_prepare_server_ota_packet(tunnel_ctx_t *ctx)
 {
     bool has_req = false;
@@ -1345,7 +1313,7 @@ static void load_next_tx_packet(tunnel_ctx_t *ctx, int64_t now_us)
         return;
     }
 
-#if CONFIG_ZREL_TUNNEL_ROLE_CLIENT
+#if ZREL_ACTIVE_ROLE_CLIENT
     if (ctx->ota_ack_pending) {
         prepare_ota_ack_packet(ctx);
         return;
@@ -1358,7 +1326,7 @@ static void load_next_tx_packet(tunnel_ctx_t *ctx, int64_t now_us)
         return;
     }
 
-    int64_t keepalive_us = (int64_t)CONFIG_ZREL_TUNNEL_KEEPALIVE_MS * 1000LL;
+    int64_t keepalive_us = (int64_t)ZREL_TUNNEL_KEEPALIVE_MS * 1000LL;
     if (now_us - ctx->last_ping_tx_us >= keepalive_us) {
         ctx->last_ping_tx_us = now_us;
         ctx->ping_seq++;
@@ -1370,7 +1338,7 @@ static void load_next_tx_packet(tunnel_ctx_t *ctx, int64_t now_us)
         return;
     }
 
-#if CONFIG_ZREL_TUNNEL_ROLE_SERVER
+#if ZREL_ACTIVE_ROLE_SERVER
     if (try_prepare_server_ota_packet(ctx)) {
         return;
     }
@@ -1390,7 +1358,7 @@ static bool flush_tx(tunnel_ctx_t *ctx, int64_t now_us)
             ctx->tx_len = 0;
             ctx->tx_sent = 0;
             ctx->tx_stall_start_us = 0;
-#if CONFIG_ZREL_TUNNEL_TLS_PSK
+#if ZREL_TUNNEL_TLS_PSK
             ctx->peer->tls_want_write = false;
             ctx->peer->tls_write_wants_read = false;
 #endif
@@ -1404,7 +1372,7 @@ static bool flush_tx(tunnel_ctx_t *ctx, int64_t now_us)
             if (ctx->tx_sent >= ctx->tx_len) {
                 ctx->tx_len = 0;
                 ctx->tx_sent = 0;
-#if CONFIG_ZREL_TUNNEL_ROLE_CLIENT
+#if ZREL_ACTIVE_ROLE_CLIENT
                 if (ctx->tx_is_ota_final_ack) {
                     ctx->tx_is_ota_final_ack = false;
                     ctx->ota_reboot_pending = false;
@@ -1571,7 +1539,7 @@ static bool handle_rx_packet(tunnel_ctx_t *ctx, uint8_t msg_type, const uint8_t 
         return true;
     }
 
-#if CONFIG_ZREL_TUNNEL_ROLE_CLIENT
+#if ZREL_ACTIVE_ROLE_CLIENT
     case TUNNEL_MSG_OTA_BEGIN: {
         if (payload_len != TUNNEL_OTA_BEGIN_PAYLOAD_LEN) {
             ESP_LOGE(TAG, "Invalid OTA_BEGIN length: %u", payload_len);
@@ -1740,9 +1708,9 @@ static bool handle_rx_packet(tunnel_ctx_t *ctx, uint8_t msg_type, const uint8_t 
         }
         return true;
     }
-#endif /* CONFIG_ZREL_TUNNEL_ROLE_CLIENT */
+#endif /* ZREL_ACTIVE_ROLE_CLIENT */
 
-#if CONFIG_ZREL_TUNNEL_ROLE_SERVER
+#if ZREL_ACTIVE_ROLE_SERVER
     case TUNNEL_MSG_OTA_ACK: {
         if (payload_len != TUNNEL_OTA_ACK_PAYLOAD_LEN) {
             ESP_LOGE(TAG, "Invalid OTA_ACK length: %u", payload_len);
@@ -1761,7 +1729,7 @@ static bool handle_rx_packet(tunnel_ctx_t *ctx, uint8_t msg_type, const uint8_t 
         }
         return true;
     }
-#endif /* CONFIG_ZREL_TUNNEL_ROLE_SERVER */
+#endif /* ZREL_ACTIVE_ROLE_SERVER */
 
     default:
         ESP_LOGE(TAG, "Unknown message type: 0x%02x", msg_type);
@@ -1826,7 +1794,7 @@ static bool process_rx(tunnel_ctx_t *ctx, int64_t now_us)
     return true;
 }
 
-#if CONFIG_ZREL_TUNNEL_ROLE_SERVER
+#if ZREL_ACTIVE_ROLE_SERVER
 static void close_listener(tunnel_ctx_t *ctx)
 {
     if (ctx->listen_fd >= 0) {
@@ -1894,7 +1862,7 @@ static void accept_pending_client(tunnel_ctx_t *ctx, int64_t now_us)
         inet_ntop(AF_INET, &remote_addr.sin_addr, ip_str, sizeof(ip_str));
         uint16_t port = ntohs(remote_addr.sin_port);
 
-#if CONFIG_ZREL_TUNNEL_TLS_PSK
+#if ZREL_TUNNEL_TLS_PSK
         int free_slot = -1;
         for (int i = 0; i < TUNNEL_MAX_PENDING; i++) {
             if (!ctx->pending[i]) {
@@ -1928,9 +1896,9 @@ static void accept_pending_client(tunnel_ctx_t *ctx, int64_t now_us)
 #endif
     }
 }
-#endif /* CONFIG_ZREL_TUNNEL_ROLE_SERVER */
+#endif /* ZREL_ACTIVE_ROLE_SERVER */
 
-#if CONFIG_ZREL_TUNNEL_ROLE_CLIENT
+#if ZREL_ACTIVE_ROLE_CLIENT
 static void close_connecting_socket(tunnel_ctx_t *ctx)
 {
     if (ctx->connecting_fd >= 0) {
@@ -1949,7 +1917,7 @@ static void on_client_tcp_established(tunnel_ctx_t *ctx, int fd, const char *ip_
         (void)schedule_client_reconnect(ctx, now_us);
         return;
     }
-#if CONFIG_ZREL_TUNNEL_TLS_PSK
+#if ZREL_TUNNEL_TLS_PSK
     ctx->pending[0] = conn;
     step_pending_slot(ctx, 0, now_us);
 #else
@@ -1964,7 +1932,7 @@ static void start_client_connect(tunnel_ctx_t *ctx, int64_t *io_now_us)
     uint16_t target_port = get_effective_port();
     if (!host || host[0] == '\0') {
         if (!ctx->empty_host_warned) {
-            ESP_LOGW(TAG, "Tunnel client role selected but server host is empty (set CONFIG_ZREL_TUNNEL_SERVER_HOST or ZREL_TUNNEL_SERVER_HOST)");
+            ESP_LOGW(TAG, "Tunnel client role selected but ZREL_CLIENT_SERVER_HOST in board_config.h is empty");
             ctx->empty_host_warned = true;
         }
         (void)schedule_client_reconnect(ctx, now_us);
@@ -2066,12 +2034,12 @@ static void finish_client_connect(tunnel_ctx_t *ctx, int64_t now_us)
         close_connecting_socket(ctx);
     }
 }
-#endif /* CONFIG_ZREL_TUNNEL_ROLE_CLIENT */
+#endif /* ZREL_ACTIVE_ROLE_CLIENT */
 
 static void maybe_log_stats(tunnel_ctx_t *ctx, int64_t now_us, bool net_up)
 {
-#if CONFIG_ZREL_TUNNEL_STATS_INTERVAL_SEC > 0
-    int64_t interval_us = (int64_t)CONFIG_ZREL_TUNNEL_STATS_INTERVAL_SEC * 1000000LL;
+#if ZREL_TUNNEL_STATS_INTERVAL_SEC > 0
+    int64_t interval_us = (int64_t)ZREL_TUNNEL_STATS_INTERVAL_SEC * 1000000LL;
     if (now_us - ctx->last_stats_us < interval_us) {
         return;
     }
@@ -2090,7 +2058,7 @@ static void maybe_log_stats(tunnel_ctx_t *ctx, int64_t now_us, bool net_up)
                  "tx=%" PRIu32 " rx=%" PRIu32 " drop_tx=%" PRIu32 " drop_rx=%" PRIu32
                  " hello=%" PRIu32 "/%" PRIu32 " ping=%" PRIu32 "/%" PRIu32
                  " rtt=%" PRId32 "ms rec=%" PRIu32
-#if CONFIG_ZREL_TUNNEL_TLS_PSK
+#if ZREL_TUNNEL_TLS_PSK
                  " rej=%" PRIu32
 #endif
                  " vtx=%" PRIu32 "/%" PRIu32 " mir=%" PRIu32 " vrx=%" PRIu32 "/%" PRIu32 " dedup=%" PRIu32,
@@ -2104,7 +2072,7 @@ static void maybe_log_stats(tunnel_ctx_t *ctx, int64_t now_us, bool net_up)
                  stats.hello_tx, stats.hello_rx,
                  stats.ping_tx, stats.pong_rx,
                  stats.last_rtt_ms, stats.reconnects,
-#if CONFIG_ZREL_TUNNEL_TLS_PSK
+#if ZREL_TUNNEL_TLS_PSK
                  stats.tls_rejected,
 #endif
                  local.vtx_unicast_ok, local.vtx_unicast_fail,
@@ -2115,7 +2083,7 @@ static void maybe_log_stats(tunnel_ctx_t *ctx, int64_t now_us, bool net_up)
         ESP_LOGI(TAG,
                  "Stats [%s] %s net=%s tx=%" PRIu32 " rx=%" PRIu32
                  " drop_tx=%" PRIu32 " drop_rx=%" PRIu32 " rec=%" PRIu32
-#if CONFIG_ZREL_TUNNEL_TLS_PSK
+#if ZREL_TUNNEL_TLS_PSK
                  " rej=%" PRIu32
 #endif
                  " vtx=%" PRIu32 "/%" PRIu32 " mir=%" PRIu32 " vrx=%" PRIu32 "/%" PRIu32 " dedup=%" PRIu32,
@@ -2125,7 +2093,7 @@ static void maybe_log_stats(tunnel_ctx_t *ctx, int64_t now_us, bool net_up)
                  stats.tx_frames, stats.rx_frames,
                  stats.dropped_tx_frames, stats.dropped_rx_frames,
                  stats.reconnects,
-#if CONFIG_ZREL_TUNNEL_TLS_PSK
+#if ZREL_TUNNEL_TLS_PSK
                  stats.tls_rejected,
 #endif
                  local.vtx_unicast_ok, local.vtx_unicast_fail,
@@ -2163,7 +2131,7 @@ static int64_t compute_wait_us(const tunnel_ctx_t *ctx, int64_t now_us, bool net
             wait_us = min_positive_delay_us(wait_us, ctx->tx_stall_start_us + timeout_us, now_us);
         }
     }
-#if CONFIG_ZREL_TUNNEL_ROLE_CLIENT
+#if ZREL_ACTIVE_ROLE_CLIENT
     else if (net_up && ctx->connecting_fd >= 0) {
         wait_us = min_positive_delay_us(wait_us, ctx->connect_start_us + timeout_us, now_us);
     } else if (net_up && ctx->next_connect_us > now_us) {
@@ -2175,8 +2143,8 @@ static int64_t compute_wait_us(const tunnel_ctx_t *ctx, int64_t now_us, bool net
     (void)timeout_us;
 #endif
 
-#if CONFIG_ZREL_TUNNEL_TLS_PSK
-    const int64_t hs_timeout_us = (int64_t)CONFIG_ZREL_TUNNEL_HANDSHAKE_TIMEOUT_MS * 1000LL;
+#if ZREL_TUNNEL_TLS_PSK
+    const int64_t hs_timeout_us = (int64_t)ZREL_TUNNEL_HANDSHAKE_TIMEOUT_MS * 1000LL;
     for (int i = 0; i < TUNNEL_MAX_PENDING; i++) {
         if (ctx->pending[i] != NULL) {
             wait_us = min_positive_delay_us(
@@ -2185,8 +2153,8 @@ static int64_t compute_wait_us(const tunnel_ctx_t *ctx, int64_t now_us, bool net
     }
 #endif
 
-#if CONFIG_ZREL_TUNNEL_STATS_INTERVAL_SEC > 0
-    int64_t stats_deadline = ctx->last_stats_us + (int64_t)CONFIG_ZREL_TUNNEL_STATS_INTERVAL_SEC * 1000000LL;
+#if ZREL_TUNNEL_STATS_INTERVAL_SEC > 0
+    int64_t stats_deadline = ctx->last_stats_us + (int64_t)ZREL_TUNNEL_STATS_INTERVAL_SEC * 1000000LL;
     wait_us = min_positive_delay_us(wait_us, stats_deadline, now_us);
 #endif
     return wait_us;
@@ -2206,7 +2174,7 @@ static void tunnel_task(void *arg)
     ctx->connecting_fd = -1;
     ctx->last_stats_us = esp_timer_get_time();
 
-#if CONFIG_ZREL_TUNNEL_TLS_PSK
+#if ZREL_TUNNEL_TLS_PSK
     if (init_tls_shared(&ctx->tls) != ESP_OK) {
         ESP_LOGE(TAG, "TLS-PSK initialization failed; tunnel task exiting");
         free(ctx);
@@ -2215,20 +2183,20 @@ static void tunnel_task(void *arg)
     }
 #endif
 
-    const int64_t keepalive_us = (int64_t)CONFIG_ZREL_TUNNEL_KEEPALIVE_MS * 1000LL;
+    const int64_t keepalive_us = (int64_t)ZREL_TUNNEL_KEEPALIVE_MS * 1000LL;
     const int64_t timeout_us = get_effective_timeout_us();
 
     ESP_LOGI(TAG,
              "Tunnel task started (role=%s, mode=%s, port=%u, keepalive=%dms, timeout=%" PRId64 "ms, q=%d)",
              role_str(),
-#if CONFIG_ZREL_TUNNEL_TLS_PSK
+#if ZREL_TUNNEL_TLS_PSK
              "tls-psk",
 #else
              "plain-tcp",
 #endif
              get_effective_port(),
-             CONFIG_ZREL_TUNNEL_KEEPALIVE_MS, timeout_us / 1000LL,
-             CONFIG_ZREL_TUNNEL_QUEUE_DEPTH);
+             ZREL_TUNNEL_KEEPALIVE_MS, timeout_us / 1000LL,
+             ZREL_TUNNEL_QUEUE_DEPTH);
 
     while (true) {
         int64_t now_us = esp_timer_get_time();
@@ -2241,10 +2209,10 @@ static void tunnel_task(void *arg)
             if (ctx->peer != NULL) {
                 disconnect_peer(ctx, "network down", false);
             }
-#if CONFIG_ZREL_TUNNEL_TLS_PSK
+#if ZREL_TUNNEL_TLS_PSK
             destroy_all_pending(ctx);
 #endif
-#if CONFIG_ZREL_TUNNEL_ROLE_SERVER
+#if ZREL_ACTIVE_ROLE_SERVER
             close_listener(ctx);
 #else
             close_connecting_socket(ctx);
@@ -2252,11 +2220,11 @@ static void tunnel_task(void *arg)
             reset_client_backoff(ctx);
 #endif
         } else {
-#if CONFIG_ZREL_TUNNEL_ROLE_SERVER
+#if ZREL_ACTIVE_ROLE_SERVER
             ensure_listener(ctx);
 #else
             bool busy = (ctx->peer != NULL) || (ctx->connecting_fd >= 0);
-#if CONFIG_ZREL_TUNNEL_TLS_PSK
+#if ZREL_TUNNEL_TLS_PSK
             if (!busy && has_pending_handshakes(ctx)) {
                 busy = true;
             }
@@ -2267,7 +2235,7 @@ static void tunnel_task(void *arg)
 #endif
         }
 
-#if CONFIG_ZREL_TUNNEL_ROLE_CLIENT
+#if ZREL_ACTIVE_ROLE_CLIENT
         if (ctx->connecting_fd >= 0 && (now_us - ctx->connect_start_us) >= timeout_us) {
             uint32_t retry_ms = schedule_client_reconnect(ctx, now_us);
             ESP_LOGW(TAG, "TCP connect timeout to %s:%u; retrying in %" PRIu32 " ms",
@@ -2276,7 +2244,7 @@ static void tunnel_task(void *arg)
         }
 #endif
 
-#if CONFIG_ZREL_TUNNEL_TLS_PSK
+#if ZREL_TUNNEL_TLS_PSK
         check_pending_timeouts(ctx, now_us);
 #endif
 
@@ -2297,7 +2265,7 @@ static void tunnel_task(void *arg)
             }
         }
 
-#if CONFIG_ZREL_TUNNEL_TLS_PSK
+#if ZREL_TUNNEL_TLS_PSK
         /* Drain any decrypted application data still buffered in mbedTLS before sleeping in select(). */
         if (ctx->peer != NULL && mbedtls_ssl_get_bytes_avail(&ctx->peer->ssl) > 0) {
             process_rx(ctx, now_us);
@@ -2349,7 +2317,7 @@ static void tunnel_task(void *arg)
             }
         }
 
-#if CONFIG_ZREL_TUNNEL_TLS_PSK
+#if ZREL_TUNNEL_TLS_PSK
         tunnel_conn_t *pending_snap[TUNNEL_MAX_PENDING] = {0};
         int pending_fd_snap[TUNNEL_MAX_PENDING];
         for (int i = 0; i < TUNNEL_MAX_PENDING; i++) {
@@ -2409,7 +2377,7 @@ static void tunnel_task(void *arg)
             if (ctx->peer == peer_snap &&
                 (FD_ISSET(peer_fd_snap, &wfds) || ctx->pong_pending || ctx->hello_pending ||
                  ctx->peer_info_pending ||
-#if CONFIG_ZREL_TUNNEL_ROLE_CLIENT
+#if ZREL_ACTIVE_ROLE_CLIENT
                  ctx->ota_ack_pending ||
 #endif
                  tunnel_server_has_ota_tx_pending() ||
@@ -2419,14 +2387,14 @@ static void tunnel_task(void *arg)
             }
         }
 
-#if CONFIG_ZREL_TUNNEL_ROLE_CLIENT
+#if ZREL_ACTIVE_ROLE_CLIENT
         if (ctx->connecting_fd >= 0 &&
             (FD_ISSET(ctx->connecting_fd, &wfds) || FD_ISSET(ctx->connecting_fd, &efds))) {
             finish_client_connect(ctx, now_us);
         }
 #endif
 
-#if CONFIG_ZREL_TUNNEL_TLS_PSK
+#if ZREL_TUNNEL_TLS_PSK
         for (int i = 0; i < TUNNEL_MAX_PENDING; i++) {
             int pfd = pending_fd_snap[i];
             if (pfd >= 0 && ctx->pending[i] == pending_snap[i]) {
@@ -2439,7 +2407,7 @@ static void tunnel_task(void *arg)
         }
 #endif
 
-#if CONFIG_ZREL_TUNNEL_ROLE_SERVER
+#if ZREL_ACTIVE_ROLE_SERVER
         if (ctx->listen_fd >= 0 && FD_ISSET(ctx->listen_fd, &rfds)) {
             accept_pending_client(ctx, now_us);
         }
@@ -2458,13 +2426,13 @@ esp_err_t tunnel_start(void)
         return ESP_ERR_NO_MEM;
     }
 
-    s_tx_queue = xQueueCreate(CONFIG_ZREL_TUNNEL_QUEUE_DEPTH, sizeof(tunnel_zigbee_frame_t));
-    s_rx_queue = xQueueCreate(CONFIG_ZREL_TUNNEL_QUEUE_DEPTH, sizeof(tunnel_zigbee_frame_t));
+    s_tx_queue = xQueueCreate(ZREL_TUNNEL_QUEUE_DEPTH, sizeof(tunnel_zigbee_frame_t));
+    s_rx_queue = xQueueCreate(ZREL_TUNNEL_QUEUE_DEPTH, sizeof(tunnel_zigbee_frame_t));
     if (!s_tx_queue || !s_rx_queue) {
         return ESP_ERR_NO_MEM;
     }
 
-#if CONFIG_ZREL_TUNNEL_ROLE_SERVER
+#if ZREL_ACTIVE_ROLE_SERVER
     s_ota_tx_queued_sem = xSemaphoreCreateBinary();
     s_ota_ack_sem = xSemaphoreCreateBinary();
     if (!s_ota_tx_queued_sem || !s_ota_ack_sem) {
@@ -2653,7 +2621,7 @@ const char *tunnel_ota_status_to_str(tunnel_ota_status_t status)
     }
 }
 
-#if CONFIG_ZREL_TUNNEL_ROLE_SERVER
+#if ZREL_ACTIVE_ROLE_SERVER
 static esp_err_t server_ota_send_and_maybe_wait(tunnel_msg_type_t type, uint16_t session_id,
                                                 uint8_t target_role, uint32_t offset,
                                                 uint32_t total_size, const uint8_t *data,
@@ -2849,7 +2817,7 @@ void tunnel_ota_abort(uint16_t session_id)
                                          NULL, 0, false, false, 0, NULL, NULL);
 }
 
-#else /* !CONFIG_ZREL_TUNNEL_ROLE_SERVER */
+#else /* !ZREL_ACTIVE_ROLE_SERVER */
 
 esp_err_t tunnel_ota_begin(uint32_t total_size, uint8_t target_role,
                            uint16_t *out_session_id,
@@ -2892,9 +2860,9 @@ void tunnel_ota_abort(uint16_t session_id)
     (void)session_id;
 }
 
-#endif /* CONFIG_ZREL_TUNNEL_ROLE_SERVER */
+#endif /* ZREL_ACTIVE_ROLE_SERVER */
 
-#else /* CONFIG_ZREL_TUNNEL_ROLE_DISABLED */
+#else /* ZREL_ACTIVE_ROLE_DISABLED */
 
 esp_err_t tunnel_start(void)
 {
@@ -3009,4 +2977,4 @@ void tunnel_ota_abort(uint16_t session_id)
     (void)session_id;
 }
 
-#endif /* !CONFIG_ZREL_TUNNEL_ROLE_DISABLED */
+#endif /* !ZREL_ACTIVE_ROLE_DISABLED */

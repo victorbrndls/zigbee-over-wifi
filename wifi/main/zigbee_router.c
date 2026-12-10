@@ -16,8 +16,8 @@
 #include "ha/esp_zigbee_ha_standard.h"
 #include "nwk/esp_zigbee_nwk.h"
 #include "radio_hook.h"
-#include "sdkconfig.h"
 #include "zcl/esp_zigbee_zcl_basic.h"
+#include "zrel_config.h"
 
 #define ZIGBEE_ROUTER_ENDPOINT        1
 #define ZIGBEE_TASK_STACK_SIZE        8192
@@ -358,20 +358,20 @@ static void zigbee_router_task(void *arg)
         .esp_zb_role = ESP_ZB_DEVICE_TYPE_ROUTER,
         .install_code_policy = false,
         .nwk_cfg.zczr_cfg = {
-            .max_children = CONFIG_ZREL_ZB_MAX_CHILDREN,
+            .max_children = ZREL_ZB_MAX_CHILDREN,
         },
     };
     esp_zb_init(&zb_nwk_cfg);
 
     ESP_ERROR_CHECK(esp_zb_device_register(create_router_endpoints()));
-    ESP_ERROR_CHECK(esp_zb_set_primary_network_channel_set(CONFIG_ZREL_ZB_CHANNEL_MASK));
+    ESP_ERROR_CHECK(esp_zb_set_primary_network_channel_set(ZREL_ZB_CHANNEL_MASK));
 
     ESP_LOGI(TAG, "Starting Zigbee Router (UART%d RX=GPIO%d TX=GPIO%d @ %d baud, channel mask 0x%08" PRIx32 ")",
-             CONFIG_ZREL_ZB_RCP_UART_PORT,
-             CONFIG_ZREL_ZB_RCP_UART_RX_PIN,
-             CONFIG_ZREL_ZB_RCP_UART_TX_PIN,
-             CONFIG_ZREL_ZB_RCP_UART_BAUD_RATE,
-             (uint32_t)CONFIG_ZREL_ZB_CHANNEL_MASK);
+             ZREL_ZB_RCP_UART_PORT,
+             ZREL_ZB_RCP_UART_RX_PIN,
+             ZREL_ZB_RCP_UART_TX_PIN,
+             ZREL_ZB_RCP_UART_BAUD_RATE,
+             (uint32_t)ZREL_ZB_CHANNEL_MASK);
 
     ESP_ERROR_CHECK(esp_zb_start(false));
     esp_zb_set_node_descriptor_power_source(true);
@@ -397,11 +397,11 @@ esp_err_t zigbee_router_start(void)
         .radio_config = {
             .radio_mode = ZB_RADIO_MODE_UART_RCP,
             .radio_uart_config = {
-                .port = CONFIG_ZREL_ZB_RCP_UART_PORT,
-                .rx_pin = CONFIG_ZREL_ZB_RCP_UART_RX_PIN,
-                .tx_pin = CONFIG_ZREL_ZB_RCP_UART_TX_PIN,
+                .port = ZREL_ZB_RCP_UART_PORT,
+                .rx_pin = ZREL_ZB_RCP_UART_RX_PIN,
+                .tx_pin = ZREL_ZB_RCP_UART_TX_PIN,
                 .uart_config = {
-                    .baud_rate = CONFIG_ZREL_ZB_RCP_UART_BAUD_RATE,
+                    .baud_rate = ZREL_ZB_RCP_UART_BAUD_RATE,
                     .data_bits = UART_DATA_8_BITS,
                     .parity = UART_PARITY_DISABLE,
                     .stop_bits = UART_STOP_BITS_1,

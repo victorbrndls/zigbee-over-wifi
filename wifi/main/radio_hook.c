@@ -17,8 +17,8 @@
 #include "esp_vfs_eventfd.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/portmacro.h"
-#include "sdkconfig.h"
 #include "tunnel.h"
+#include "zrel_config.h"
 
 #define BCAST_DEDUP_SIZE        64U
 #define BCAST_DEDUP_WINDOW_US   500000LL
@@ -401,7 +401,7 @@ static void hook_receive_done(const uint8_t *frame, esp_ieee802154_frame_info_t 
     uint8_t cached_ch = s_state.channel;
     portEXIT_CRITICAL(&s_state_lock);
 
-#if CONFIG_ZREL_RADIO_HOOK_TRACE
+#if ZREL_RADIO_HOOK_TRACE
     char summary[96];
     uint8_t len = frame ? frame[0] : 0;
     int rssi = frame_info ? frame_info->rssi : 0;
@@ -522,7 +522,7 @@ static void hook_transmit_done(const uint8_t *frame, const uint8_t *ack,
     s_state.tx_done_count++;
     portEXIT_CRITICAL(&s_state_lock);
 
-#if CONFIG_ZREL_RADIO_HOOK_TRACE
+#if ZREL_RADIO_HOOK_TRACE
     uint8_t len = frame ? frame[0] : 0;
     uint8_t seq = (frame && len >= 3) ? frame[3] : 0;
     if (ack && ack[0] >= 3) {
@@ -549,7 +549,7 @@ static void hook_transmit_failed(esp_ieee802154_tx_error_t error)
     s_state.tx_fail_count++;
     portEXIT_CRITICAL(&s_state_lock);
 
-#if CONFIG_ZREL_RADIO_HOOK_TRACE
+#if ZREL_RADIO_HOOK_TRACE
     ESP_LOGW(TAG, "TX_FAIL err=%s (%d)", tx_err_str(error), (int)error);
 #endif
 
@@ -826,7 +826,7 @@ esp_err_t __wrap_esp_radio_spinel_transmit(uint8_t *frame, uint8_t channel, bool
             }
             portEXIT_CRITICAL(&s_state_lock);
 
-#if CONFIG_ZREL_RADIO_HOOK_TRACE
+#if ZREL_RADIO_HOOK_TRACE
             char summary[96];
             format_mac_summary(frame, summary, sizeof(summary));
             ESP_LOGI(TAG, "VTX ch=%u len=%u queued=%s %s",
@@ -862,7 +862,7 @@ esp_err_t __wrap_esp_radio_spinel_transmit(uint8_t *frame, uint8_t channel, bool
         s_deferred_rx = false;
         portEXIT_CRITICAL(&s_state_lock);
 
-#if CONFIG_ZREL_RADIO_HOOK_TRACE
+#if ZREL_RADIO_HOOK_TRACE
         char summary[96];
         uint8_t len = frame ? frame[0] : 0;
         format_mac_summary(frame, summary, sizeof(summary));
@@ -943,7 +943,7 @@ static void deliver_pending_virtual_tx(void)
         s_state.tx_done_count++;
         portEXIT_CRITICAL(&s_state_lock);
 
-#if CONFIG_ZREL_RADIO_HOOK_TRACE
+#if ZREL_RADIO_HOOK_TRACE
         if (ack_req) {
             ESP_LOGI(TAG, "VTX_DONE len=%u seq=%u ack_len=5 ack_seq=%u fp=0",
                      frame_copy[0], seq, seq);
@@ -960,7 +960,7 @@ static void deliver_pending_virtual_tx(void)
         s_state.tx_fail_count++;
         portEXIT_CRITICAL(&s_state_lock);
 
-#if CONFIG_ZREL_RADIO_HOOK_TRACE
+#if ZREL_RADIO_HOOK_TRACE
         ESP_LOGW(TAG, "VTX_FAIL err=%s (%d) seq=%u", tx_err_str(tx_err), (int)tx_err, seq);
 #endif
         if (s_real_callbacks[ESP_RADIO_SPINEL_ZIGBEE].transmit_failed) {
@@ -1050,7 +1050,7 @@ static void drain_tunneled_rx(void)
         s_state.vrx_injected++;
         portEXIT_CRITICAL(&s_state_lock);
 
-#if CONFIG_ZREL_RADIO_HOOK_TRACE
+#if ZREL_RADIO_HOOK_TRACE
         char summary[96];
         format_mac_summary(rx_frame, summary, sizeof(summary));
         ESP_LOGI(TAG, "VRX len=%u ch=%u %s", rx_frame[0], rx_ch, summary);

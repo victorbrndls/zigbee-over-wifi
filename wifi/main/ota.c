@@ -10,11 +10,11 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
-#include "sdkconfig.h"
+#include "zrel_config.h"
 
-#if CONFIG_ZREL_TUNNEL_ROLE_SERVER
+#if ZREL_ACTIVE_ROLE_SERVER
 #define ZREL_COMPILED_ROLE ZREL_APP_ROLE_SERVER
-#elif CONFIG_ZREL_TUNNEL_ROLE_CLIENT
+#elif ZREL_ACTIVE_ROLE_CLIENT
 #define ZREL_COMPILED_ROLE ZREL_APP_ROLE_CLIENT
 #else
 #define ZREL_COMPILED_ROLE ZREL_APP_ROLE_DISABLED

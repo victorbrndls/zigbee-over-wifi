@@ -1,0 +1,54 @@
+#pragma once
+
+#include <stdbool.h>
+
+/* ============================================================================
+ * ACTIVE BOARD TOGGLE (used by VS Code Build/Flash and plain `idf.py build`)
+ *   true  = Site A (Server — main site, hosts LAN HTTP OTA server)
+ *   false = Site B (Client — remote site / phone hotspot)
+ *
+ * NOTE: `.\tools\idf-role.ps1 server|client ...` overrides this via
+ *       -DZREL_ROLE_OVERRIDE=1|2 so OTA builds produce both `.bin` files
+ *       from this same config without flipping the boolean.
+ * ============================================================================ */
+#define ZREL_FLASH_SERVER                true
+#define ZREL_TUNNEL_ENABLED              true /* set false for standalone Zigbee router */
+
+/* ============================================================================
+ * SITE A — SERVER BOARD (preserved when flashing Client)
+ * ============================================================================ */
+#define ZREL_SERVER_STATUS_LED_GPIO      48    /* 48 on DevKitC-1 v1.0 / N16R8, 38 on v1.1 */
+#define ZREL_SERVER_TUNNEL_PORT          54321 /* local TCP port Site A listens on */
+#define ZREL_SERVER_OTA_HTTP_ENABLED     true  /* unauthenticated LAN HTTP OTA server */
+#define ZREL_SERVER_OTA_HTTP_PORT        8080  /* do NOT port-forward on WAN router */
+
+/* ============================================================================
+ * SITE B — CLIENT BOARD (preserved when flashing Server)
+ * ============================================================================ */
+#define ZREL_CLIENT_STATUS_LED_GPIO      48    /* 48 on DevKitC-1 v1.0 / N16R8, 38 on v1.1 */
+#define ZREL_CLIENT_SERVER_HOST          "your-ddns-or-wan-ip"
+#define ZREL_CLIENT_TUNNEL_PORT          54321 /* router forwarded WAN port (or 54321 on LAN) */
+#define ZREL_CLIENT_RECONNECT_MS         1000
+#define ZREL_CLIENT_RECONNECT_MAX_MS     15000
+
+/* ============================================================================
+ * SHARED SETTINGS (both ESP32-S3 boards)
+ * ============================================================================ */
+#define ZREL_WIFI_RETRY_INTERVAL_SEC     12
+
+/* Zigbee RCP UART1 link (ESP32-S3 <-> ESP32-C6) */
+#define ZREL_ZB_RCP_UART_PORT            1
+#define ZREL_ZB_RCP_UART_RX_PIN          18
+#define ZREL_ZB_RCP_UART_TX_PIN          17
+#define ZREL_ZB_RCP_UART_BAUD_RATE       460800
+#define ZREL_ZB_CHANNEL_MASK             0x07FFF800
+#define ZREL_ZB_MAX_CHILDREN             10
+#define ZREL_RADIO_HOOK_TRACE            true
+
+/* Tunnel transport & keepalive */
+#define ZREL_TUNNEL_TLS_PSK              true
+#define ZREL_TUNNEL_HANDSHAKE_TIMEOUT_MS 3000
+#define ZREL_TUNNEL_KEEPALIVE_MS         5000
+#define ZREL_TUNNEL_TIMEOUT_MS           15000
+#define ZREL_TUNNEL_QUEUE_DEPTH          16
+#define ZREL_TUNNEL_STATS_INTERVAL_SEC   30

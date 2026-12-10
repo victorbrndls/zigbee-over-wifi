@@ -12,12 +12,12 @@
 #include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "ota.h"
-#include "sdkconfig.h"
 #include "tunnel.h"
+#include "zrel_config.h"
 
 static const char *TAG = "zrel_ota_http";
 
-#if CONFIG_ZREL_TUNNEL_ROLE_SERVER && CONFIG_ZREL_OTA_HTTP_SERVER
+#if ZREL_ACTIVE_OTA_HTTP_ENABLED
 
 #define OTA_MAX_IMAGE_BYTES (3U * 1024U * 1024U)
 
@@ -370,7 +370,7 @@ esp_err_t ota_http_start(void)
     }
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    config.server_port = CONFIG_ZREL_OTA_HTTP_PORT;
+    config.server_port = ZREL_ACTIVE_OTA_HTTP_PORT;
     config.stack_size = 8192;
     config.recv_wait_timeout = 15;
     config.send_wait_timeout = 15;
@@ -378,7 +378,7 @@ esp_err_t ota_http_start(void)
     esp_err_t err = httpd_start(&s_httpd, &config);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to start OTA HTTP server on port %d: %s",
-                 CONFIG_ZREL_OTA_HTTP_PORT, esp_err_to_name(err));
+                 ZREL_ACTIVE_OTA_HTTP_PORT, esp_err_to_name(err));
         return err;
     }
 
@@ -406,11 +406,11 @@ esp_err_t ota_http_start(void)
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_httpd, &remote_uri));
 
     ESP_LOGI(TAG, "OTA HTTP server started on port %d (GET /ota/status, POST /ota/local, POST /ota/remote)",
-             CONFIG_ZREL_OTA_HTTP_PORT);
+             ZREL_ACTIVE_OTA_HTTP_PORT);
     return ESP_OK;
 }
 
-#else /* !(CONFIG_ZREL_TUNNEL_ROLE_SERVER && CONFIG_ZREL_OTA_HTTP_SERVER) */
+#else /* !ZREL_ACTIVE_OTA_HTTP_ENABLED */
 
 esp_err_t ota_http_start(void)
 {

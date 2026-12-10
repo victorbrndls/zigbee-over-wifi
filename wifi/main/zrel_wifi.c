@@ -12,26 +12,30 @@
 #include "nvs_flash.h"
 #include "ota.h"
 #include "ota_http.h"
-#include "sdkconfig.h"
 #include "status_led.h"
 #include "tunnel.h"
-#include "wifi_secrets.h"
 #include "zigbee_router.h"
+#include "zrel_config.h"
 
-#define WIFI_RECONNECT_INTERVAL_US ((uint64_t)CONFIG_ZREL_WIFI_RETRY_INTERVAL_SEC * 1000000ULL)
-
-#if CONFIG_ZREL_TUNNEL_ROLE_CLIENT && defined(ZREL_CLIENT_WIFI_SSID) && defined(ZREL_CLIENT_WIFI_PASSWORD)
-#define ZREL_ACTIVE_WIFI_SSID     ZREL_CLIENT_WIFI_SSID
-#define ZREL_ACTIVE_WIFI_PASSWORD ZREL_CLIENT_WIFI_PASSWORD
+#if defined(ZREL_ROLE_OVERRIDE)
+#if ZREL_ACTIVE_ROLE_SERVER
+#pragma message(">>> ZREL TARGET: SITE A (SERVER) [via ZREL_ROLE_OVERRIDE] <<<")
+#elif ZREL_ACTIVE_ROLE_CLIENT
+#pragma message(">>> ZREL TARGET: SITE B (CLIENT) [via ZREL_ROLE_OVERRIDE] <<<")
 #else
-#define ZREL_ACTIVE_WIFI_SSID     ZREL_WIFI_SSID
-#define ZREL_ACTIVE_WIFI_PASSWORD ZREL_WIFI_PASSWORD
+#pragma message(">>> ZREL TARGET: DISABLED [via ZREL_ROLE_OVERRIDE] <<<")
+#endif
+#else
+#if ZREL_ACTIVE_ROLE_SERVER
+#pragma message(">>> ZREL TARGET: SITE A (SERVER) [from board_config.h] <<<")
+#elif ZREL_ACTIVE_ROLE_CLIENT
+#pragma message(">>> ZREL TARGET: SITE B (CLIENT) [from board_config.h] <<<")
+#else
+#pragma message(">>> ZREL TARGET: DISABLED [from board_config.h] <<<")
+#endif
 #endif
 
-_Static_assert(sizeof(ZREL_ACTIVE_WIFI_SSID) > 1 && sizeof(ZREL_ACTIVE_WIFI_SSID) <= 33,
-               "Wi-Fi SSID must contain 1-32 bytes");
-_Static_assert(sizeof(ZREL_ACTIVE_WIFI_PASSWORD) >= 9 && sizeof(ZREL_ACTIVE_WIFI_PASSWORD) <= 64,
-               "Wi-Fi passphrase must contain 8-63 bytes");
+#define WIFI_RECONNECT_INTERVAL_US ((uint64_t)ZREL_WIFI_RETRY_INTERVAL_SEC * 1000000ULL)
 
 static const char *TAG = "zrel_wifi";
 static esp_netif_t *s_sta;
@@ -78,9 +82,9 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
                  IP2STR(&event->ip_info.ip),
                  IP2STR(&event->ip_info.netmask),
                  IP2STR(&event->ip_info.gw));
-#if CONFIG_ZREL_TUNNEL_ROLE_SERVER && CONFIG_ZREL_OTA_HTTP_SERVER
+#if ZREL_ACTIVE_OTA_HTTP_ENABLED
         ESP_LOGI(TAG, "OTA HTTP server ready: http://" IPSTR ":%d/ota/status",
-                 IP2STR(&event->ip_info.ip), CONFIG_ZREL_OTA_HTTP_PORT);
+                 IP2STR(&event->ip_info.ip), ZREL_ACTIVE_OTA_HTTP_PORT);
 #endif
         status_led_set_state(STATUS_LED_CONNECTED);
         tunnel_set_network_up(true);
@@ -110,7 +114,7 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         const wifi_event_sta_disconnected_t *event = data;
         s_scan_before_connect = event->reason == WIFI_REASON_NO_AP_FOUND;
         ESP_LOGW(TAG, "Disconnected (reason %u); retrying in %d seconds",
-                 event->reason, CONFIG_ZREL_WIFI_RETRY_INTERVAL_SEC);
+                 event->reason, ZREL_WIFI_RETRY_INTERVAL_SEC);
         status_led_set_state(STATUS_LED_ERROR);
         tunnel_set_network_up(false);
         schedule_reconnect();
@@ -133,7 +137,7 @@ void app_main(void)
     }
     ESP_ERROR_CHECK(err);
     ESP_ERROR_CHECK(ota_init());
-    ESP_ERROR_CHECK(status_led_init(CONFIG_ZREL_STATUS_LED_GPIO));
+    ESP_ERROR_CHECK(status_led_init(ZREL_ACTIVE_STATUS_LED_GPIO));
     status_led_set_state(STATUS_LED_CONNECTING);
 
     ESP_ERROR_CHECK(esp_netif_init());
