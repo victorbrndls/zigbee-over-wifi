@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "diag.h"
 #include "esp_err.h"
 
 #ifdef __cplusplus
@@ -36,6 +37,7 @@ typedef struct {
     bool received;
     uint8_t role;
     bool ota_capable;
+    bool diag_capable;
     char partition[17];
     char version[33];
     char elf_sha256[17];
@@ -70,6 +72,7 @@ typedef struct {
     uint32_t reconnects;
     uint32_t tls_rejected;
     int32_t last_rtt_ms;
+    char last_disconnect_reason[ZREL_DIAG_DISCONNECT_REASON_LEN];
 } tunnel_stats_t;
 
 typedef void (*tunnel_rx_notify_cb_t)(void *ctx);
@@ -159,6 +162,14 @@ esp_err_t tunnel_ota_end(uint16_t session_id, uint32_t total_size,
  * @brief Send a best-effort OTA_ABORT for an in-flight remote OTA session (Server role only).
  */
 void tunnel_ota_abort(uint16_t session_id);
+
+/**
+ * @brief Fetch a live diagnostics snapshot from the connected peer (Server role only).
+ *
+ * Returns ESP_ERR_INVALID_STATE if disconnected, ESP_ERR_NOT_SUPPORTED if the
+ * peer firmware does not advertise diagnostics capability, or ESP_ERR_TIMEOUT.
+ */
+esp_err_t tunnel_fetch_peer_diag(zrel_diag_snapshot_t *out_diag, uint32_t timeout_ms);
 
 #ifdef __cplusplus
 }

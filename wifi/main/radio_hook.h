@@ -20,6 +20,12 @@ typedef struct {
     uint32_t tx_count;
     uint32_t tx_done_count;
     uint32_t tx_fail_count;
+    uint32_t tx_fail_cca_busy;
+    uint32_t tx_fail_no_ack;
+    uint32_t tx_fail_other;
+    uint32_t tx_submit_fail;
+    uint32_t tx_timeouts;
+    uint8_t last_tx_err;
     uint32_t rx_count;
     uint32_t rx_bcast_dedup;
     uint32_t vtx_unicast_ok;

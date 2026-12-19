@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "diag.h"
 #include "esp_app_desc.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
@@ -34,21 +35,29 @@ static esp_err_t send_json_resp(httpd_req_t *req, const char *http_status, bool 
     return httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
 }
 
+static void json_escape(const char *src, char *dst, size_t dst_len)
+{
+    if (!dst || dst_len == 0U) {
+        return;
+    }
+    size_t j = 0;
+    for (size_t i = 0; src && src[i] != '\0' && j + 2U < dst_len; i++) {
+        char c = src[i];
+        if (c == '"' || c == '\\') {
+            dst[j++] = '\\';
+        } else if ((unsigned char)c < 0x20U) {
+            c = ' ';
+        }
+        dst[j++] = c;
+    }
+    dst[j] = '\0';
+}
+
 static esp_err_t send_json_error(httpd_req_t *req, const char *http_status, const char *msg)
 {
     char body[256];
     char safe_msg[180];
-    size_t j = 0;
-    for (size_t i = 0; msg && msg[i] != '\0' && j + 2 < sizeof(safe_msg); i++) {
-        char c = msg[i];
-        if (c == '"' || c == '\\') {
-            safe_msg[j++] = '\\';
-        } else if ((unsigned char)c < 0x20U) {
-            c = ' ';
-        }
-        safe_msg[j++] = c;
-    }
-    safe_msg[j] = '\0';
+    json_escape(msg, safe_msg, sizeof(safe_msg));
     snprintf(body, sizeof(body), "{\"status\":\"error\",\"error\":\"%s\"}\n", safe_msg);
     return send_json_resp(req, http_status, true, body);
 }
@@ -89,6 +98,224 @@ static int recv_exact_chunk(httpd_req_t *req, uint8_t *buf, size_t want)
         return -1;
     }
     return (int)got;
+}
+
+static bool buf_appendf(char *buf, size_t cap, size_t *pos, const char *fmt, ...)
+{
+    if (!buf || !pos || *pos >= cap) {
+        return false;
+    }
+    va_list args;
+    va_start(args, fmt);
+    int n = vsnprintf(buf + *pos, cap - *pos, fmt, args);
+    va_end(args);
+    if (n < 0 || (size_t)n >= cap - *pos) {
+        return false;
+    }
+    *pos += (size_t)n;
+    return true;
+}
+
+static bool append_diag_node(char *buf, size_t cap, size_t *pos, const zrel_diag_snapshot_t *d)
+{
+    char disc_esc[ZREL_DIAG_DISCONNECT_REASON_LEN * 2U];
+    json_escape(d->tunnel_last_disconnect_reason, disc_esc, sizeof(disc_esc));
+
+    if (!buf_appendf(buf, cap, pos,
+                     "{\"status\":\"ok\","
+                     "\"uptime_sec\":%" PRIu32 ","
+                     "\"free_heap\":%" PRIu32 ","
+                     "\"min_free_heap\":%" PRIu32 ","
+                     "\"trace_enabled\":%s,"
+                     "\"wifi\":{"
+                     "\"rssi\":%d,"
+                     "\"channel\":%u,"
+                     "\"disconnects\":%" PRIu32 ","
+                     "\"last_reason\":%u"
+                     "},"
+                     "\"tunnel\":{"
+                     "\"connected\":%s,"
+                     "\"rtt_ms\":%" PRId32 ","
+                     "\"tx_frames\":%" PRIu32 ","
+                     "\"rx_frames\":%" PRIu32 ","
+                     "\"drop_tx\":%" PRIu32 ","
+                     "\"drop_tx_disconnected\":%" PRIu32 ","
+                     "\"drop_tx_queue_full\":%" PRIu32 ","
+                     "\"drop_tx_on_disconnect\":%" PRIu32 ","
+                     "\"drop_rx\":%" PRIu32 ","
+                     "\"drop_rx_queue_full\":%" PRIu32 ","
+                     "\"drop_rx_on_disconnect\":%" PRIu32 ","
+                     "\"reconnects\":%" PRIu32 ","
+                     "\"tls_rejected\":%" PRIu32 ","
+                     "\"last_disconnect_reason\":\"%s\""
+                     "},"
+                     "\"radio\":{"
+                     "\"pan_id\":\"0x%04x\","
+                     "\"short_addr\":\"0x%04x\","
+                     "\"channel\":%u,"
+                     "\"tx\":%" PRIu32 ","
+                     "\"tx_done\":%" PRIu32 ","
+                     "\"tx_fail\":%" PRIu32 ","
+                     "\"tx_fail_cca_busy\":%" PRIu32 ","
+                     "\"tx_fail_no_ack\":%" PRIu32 ","
+                     "\"tx_fail_other\":%" PRIu32 ","
+                     "\"tx_submit_fail\":%" PRIu32 ","
+                     "\"tx_timeouts\":%" PRIu32 ","
+                     "\"last_tx_err\":%u,"
+                     "\"rx\":%" PRIu32 ","
+                     "\"vtx_ok\":%" PRIu32 ","
+                     "\"vtx_fail\":%" PRIu32 ","
+                     "\"bcast_mirrored\":%" PRIu32 ","
+                     "\"vrx_injected\":%" PRIu32 ","
+                     "\"vrx_dropped\":%" PRIu32 ","
+                     "\"rx_bcast_dedup\":%" PRIu32 ","
+                     "\"vrx_bcast_dedup\":%" PRIu32
+                     "},"
+                     "\"zigbee\":{"
+                     "\"joined\":%s,"
+                     "\"max_children\":%u,"
+                     "\"neighbors\":%u,"
+                     "\"children\":%u,"
+                     "\"routes\":%u,"
+                     "\"nwk_fc\":%" PRIu32 ","
+                     "\"peer_in_neighbors\":%s,"
+                     "\"peer_lqi\":%u,"
+                     "\"peer_cost\":%u,"
+                     "\"peer_age\":%u,"
+                     "\"nlme_status_total\":%" PRIu32 ","
+                     "\"nlme_no_route\":%" PRIu32 ","
+                     "\"nlme_bad_fc\":%" PRIu32 ","
+                     "\"nlme_link_fail\":%" PRIu32 ","
+                     "\"device_unavailable\":%" PRIu32 ","
+                     "\"leave_count\":%" PRIu32 ","
+                     "\"steering_fail\":%" PRIu32 ","
+                     "\"last_nlme_status\":%u,"
+                     "\"last_nlme_addr\":\"0x%04x\""
+                     "},"
+                     "\"recent_errors\":[",
+                     d->uptime_sec,
+                     d->free_heap,
+                     d->min_free_heap,
+                     d->trace_enabled ? "true" : "false",
+                     (int)d->wifi_rssi,
+                     (unsigned)d->wifi_channel,
+                     d->wifi_disconnects,
+                     (unsigned)d->wifi_last_reason,
+                     d->tunnel_connected ? "true" : "false",
+                     d->tunnel_rtt_ms,
+                     d->tunnel_tx_frames,
+                     d->tunnel_rx_frames,
+                     d->tunnel_drop_tx_total,
+                     d->tunnel_drop_tx_disconnected,
+                     d->tunnel_drop_tx_queue_full,
+                     d->tunnel_drop_tx_on_disconnect,
+                     d->tunnel_drop_rx_total,
+                     d->tunnel_drop_rx_queue_full,
+                     d->tunnel_drop_rx_on_disconnect,
+                     d->tunnel_reconnects,
+                     d->tunnel_tls_rejected,
+                     disc_esc,
+                     (unsigned)d->zb_pan_id,
+                     (unsigned)d->zb_short_addr,
+                     (unsigned)d->zb_channel,
+                     d->radio_tx_count,
+                     d->radio_tx_done_count,
+                     d->radio_tx_fail_count,
+                     d->radio_tx_fail_cca_busy,
+                     d->radio_tx_fail_no_ack,
+                     d->radio_tx_fail_other,
+                     d->radio_tx_submit_fail,
+                     d->radio_tx_timeouts,
+                     (unsigned)d->radio_last_tx_err,
+                     d->radio_rx_count,
+                     d->radio_vtx_ok,
+                     d->radio_vtx_fail,
+                     d->radio_bcast_mirrored,
+                     d->radio_vrx_injected,
+                     d->radio_vrx_dropped,
+                     d->radio_rx_bcast_dedup,
+                     d->radio_vrx_bcast_dedup,
+                     d->zb_joined ? "true" : "false",
+                     (unsigned)d->zb_max_children,
+                     (unsigned)d->zb_neighbor_count,
+                     (unsigned)d->zb_child_count,
+                     (unsigned)d->zb_route_count,
+                     d->zb_nwk_frame_counter,
+                     d->zb_peer_in_neighbors ? "true" : "false",
+                     (unsigned)d->zb_peer_lqi,
+                     (unsigned)d->zb_peer_cost,
+                     (unsigned)d->zb_peer_age,
+                     d->zb_nlme_status_total,
+                     d->zb_nlme_no_route,
+                     d->zb_nlme_bad_fc,
+                     d->zb_nlme_link_fail,
+                     d->zb_device_unavailable,
+                     d->zb_leave_count,
+                     d->zb_steering_fail,
+                     (unsigned)d->zb_last_nlme_status,
+                     (unsigned)d->zb_last_nlme_addr)) {
+        return false;
+    }
+
+    uint8_t count = (d->event_count <= ZREL_DIAG_MAX_EVENTS) ? d->event_count : ZREL_DIAG_MAX_EVENTS;
+    for (uint8_t i = 0; i < count; i++) {
+        char msg_esc[ZREL_DIAG_EVENT_MSG_LEN * 2U];
+        json_escape(d->events[i].msg, msg_esc, sizeof(msg_esc));
+        if (!buf_appendf(buf, cap, pos, "%s{\"uptime_sec\":%" PRIu32 ",\"msg\":\"%s\"}",
+                         (i == 0U) ? "" : ",",
+                         d->events[i].uptime_sec,
+                         msg_esc)) {
+            return false;
+        }
+    }
+
+    return buf_appendf(buf, cap, pos, "]}");
+}
+
+static esp_err_t handle_diag(httpd_req_t *req)
+{
+    zrel_diag_snapshot_t local_diag;
+    diag_collect_local(&local_diag);
+
+    zrel_diag_snapshot_t remote_diag;
+    esp_err_t rem_err = tunnel_fetch_peer_diag(&remote_diag, 2000U);
+
+    const size_t resp_cap = 4096U;
+    char *resp = malloc(resp_cap);
+    if (!resp) {
+        return send_json_error(req, "500 Internal Server Error", "Out of memory");
+    }
+
+    size_t pos = 0U;
+    bool ok = buf_appendf(resp, resp_cap, &pos, "{\"local\":") &&
+              append_diag_node(resp, resp_cap, &pos, &local_diag) &&
+              buf_appendf(resp, resp_cap, &pos, ",\"remote\":");
+
+    if (ok) {
+        if (rem_err == ESP_OK) {
+            ok = append_diag_node(resp, resp_cap, &pos, &remote_diag);
+        } else {
+            const char *rem_status = "disconnected";
+            if (rem_err == ESP_ERR_NOT_SUPPORTED) {
+                rem_status = "unsupported";
+            } else if (rem_err == ESP_ERR_TIMEOUT) {
+                rem_status = "timeout";
+            }
+            ok = buf_appendf(resp, resp_cap, &pos, "{\"status\":\"%s\"}", rem_status);
+        }
+    }
+    if (ok) {
+        ok = buf_appendf(resp, resp_cap, &pos, "}\n");
+    }
+
+    if (!ok) {
+        free(resp);
+        return send_json_error(req, "500 Internal Server Error", "Diagnostics response overflow");
+    }
+
+    esp_err_t send_err = send_json_resp(req, "200 OK", false, resp);
+    free(resp);
+    return send_err;
 }
 
 static esp_err_t handle_ota_status(httpd_req_t *req)
@@ -382,6 +609,12 @@ esp_err_t ota_http_start(void)
         return err;
     }
 
+    static const httpd_uri_t diag_uri = {
+        .uri = "/diag",
+        .method = HTTP_GET,
+        .handler = handle_diag,
+        .user_ctx = NULL,
+    };
     static const httpd_uri_t status_uri = {
         .uri = "/ota/status",
         .method = HTTP_GET,
@@ -401,11 +634,12 @@ esp_err_t ota_http_start(void)
         .user_ctx = NULL,
     };
 
+    ESP_ERROR_CHECK(httpd_register_uri_handler(s_httpd, &diag_uri));
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_httpd, &status_uri));
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_httpd, &local_uri));
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_httpd, &remote_uri));
 
-    ESP_LOGI(TAG, "OTA HTTP server started on port %d (GET /ota/status, POST /ota/local, POST /ota/remote)",
+    ESP_LOGI(TAG, "OTA HTTP server started on port %d (GET /diag, GET /ota/status, POST /ota/local, POST /ota/remote)",
              ZREL_ACTIVE_OTA_HTTP_PORT);
     return ESP_OK;
 }

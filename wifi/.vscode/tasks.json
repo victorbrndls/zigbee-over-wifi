@@ -137,6 +137,29 @@
             "problemMatcher": []
         },
         {
+            "label": "Wi-Fi: Diagnostics (Site A & Site B)",
+            "type": "shell",
+            "command": "powershell",
+            "args": [
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                "${workspaceFolder}/tools/ota.ps1",
+                "diag"
+            ],
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "group": "build",
+            "presentation": {
+                "reveal": "always",
+                "panel": "dedicated",
+                "clear": false
+            },
+            "problemMatcher": []
+        },
+        {
             "label": "Wi-Fi OTA: Build & Push — Client (Site B / remote)",
             "type": "shell",
             "command": "powershell",

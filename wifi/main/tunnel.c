@@ -27,6 +27,7 @@
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "diag.h"
 #include "ota.h"
 #include "radio_hook.h"
 #include "zrel_config.h"
@@ -69,6 +70,8 @@ static const char *TAG = "zrel_tunnel";
 #define TUNNEL_HELLO_PAYLOAD_LEN     16U
 #define TUNNEL_PING_PAYLOAD_LEN      8U
 #define TUNNEL_PEER_INFO_PAYLOAD_LEN 64U
+#define TUNNEL_PEER_CAP_DIAG         (1U << 0)
+#define TUNNEL_DIAG_RESP_PAYLOAD_LEN ZREL_DIAG_WIRE_LEN
 #define TUNNEL_OTA_BEGIN_PAYLOAD_LEN 8U
 #define TUNNEL_OTA_DATA_HDR_LEN      8U
 #define TUNNEL_OTA_END_PAYLOAD_LEN   8U
@@ -88,6 +91,9 @@ static const char *TAG = "zrel_tunnel";
 #define TUNNEL_TASK_PRIORITY         4
 #define TUNNEL_HELLO_DEBOUNCE_US     500000LL
 
+_Static_assert(TUNNEL_DIAG_RESP_PAYLOAD_LEN <= TUNNEL_MAX_PAYLOAD,
+               "ZREL_DIAG_WIRE_LEN must fit inside TUNNEL_MAX_PAYLOAD");
+
 #if ZREL_TUNNEL_TLS_PSK
 #if ZREL_ACTIVE_ROLE_SERVER
 #define TUNNEL_MAX_PENDING 2
@@ -102,6 +108,8 @@ typedef enum {
     TUNNEL_MSG_PONG = 0x03,
     TUNNEL_MSG_ZIGBEE_FRAME = 0x04,
     TUNNEL_MSG_PEER_INFO = 0x05,
+    TUNNEL_MSG_DIAG_REQ = 0x06,
+    TUNNEL_MSG_DIAG_RESP = 0x07,
     TUNNEL_MSG_OTA_BEGIN = 0x10,
     TUNNEL_MSG_OTA_DATA = 0x11,
     TUNNEL_MSG_OTA_END = 0x12,
@@ -191,6 +199,7 @@ typedef struct {
     int32_t ota_ack_err;
     bool ota_reboot_pending;
     bool tx_is_ota_final_ack;
+    bool diag_resp_pending;
 #endif
 } tunnel_ctx_t;
 
@@ -240,6 +249,10 @@ static tunnel_ota_rx_ack_t s_ota_rx_ack;
 static SemaphoreHandle_t s_ota_tx_queued_sem;
 static SemaphoreHandle_t s_ota_ack_sem;
 static uint16_t s_next_ota_session_id = 1;
+static bool s_diag_req_pending;
+static bool s_diag_resp_valid;
+static zrel_diag_snapshot_t s_diag_resp;
+static SemaphoreHandle_t s_diag_resp_sem;
 #endif
 
 #if ZREL_TUNNEL_TLS_PSK
@@ -310,6 +323,21 @@ static bool tunnel_server_has_ota_tx_pending(void)
     }
     xSemaphoreTake(s_mutex, portMAX_DELAY);
     bool pending = s_ota_tx_req.pending;
+    xSemaphoreGive(s_mutex);
+    return pending;
+#else
+    return false;
+#endif
+}
+
+static bool tunnel_server_has_diag_req_pending(void)
+{
+#if ZREL_ACTIVE_ROLE_SERVER
+    if (!s_mutex) {
+        return false;
+    }
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    bool pending = s_diag_req_pending;
     xSemaphoreGive(s_mutex);
     return pending;
 #else
@@ -403,6 +431,7 @@ static bool decode_hex_psk(const char *hex, uint8_t *out, size_t max_out, size_t
     if (len < 32U || len > max_out * 2U || (len % 2U) != 0U) {
         return false;
     }
+    uint8_t nonzero = 0U;
     for (size_t i = 0; i < len / 2U; i++) {
         int hi = decode_hex_nibble(hex[i * 2U]);
         int lo = decode_hex_nibble(hex[i * 2U + 1U]);
@@ -410,6 +439,10 @@ static bool decode_hex_psk(const char *hex, uint8_t *out, size_t max_out, size_t
             return false;
         }
         out[i] = (uint8_t)((hi << 4) | lo);
+        nonzero |= out[i];
+    }
+    if (nonzero == 0U) {
+        return false;
     }
     *out_len = len / 2U;
     return true;
@@ -492,7 +525,7 @@ static esp_err_t init_tls_shared(tunnel_tls_shared_t *tls)
     mbedtls_ssl_config_init(&tls->ssl_conf);
 
     if (!decode_hex_psk(ZREL_TUNNEL_PSK, tls->psk, sizeof(tls->psk), &tls->psk_len)) {
-        ESP_LOGE(TAG, "Invalid ZREL_TUNNEL_PSK format in wifi_secrets.h (expected hex bytes)");
+        ESP_LOGE(TAG, "Invalid ZREL_TUNNEL_PSK in wifi_secrets.h (expected non-zero hex key)");
         return ESP_ERR_INVALID_ARG;
     }
     tls->psk_id_len = strlen(ZREL_TUNNEL_PSK_ID);
@@ -810,12 +843,17 @@ static void disconnect_peer(tunnel_ctx_t *ctx, const char *reason, bool graceful
     s_last_peer.online = false;
     memset(&s_peer_fw_info, 0, sizeof(s_peer_fw_info));
     s_stats.last_rtt_ms = -1;
+    if (old_peer && reason) {
+        snprintf(s_stats.last_disconnect_reason, sizeof(s_stats.last_disconnect_reason), "%s", reason);
+    }
     drain_queues_locked(&tx_dropped, &rx_dropped);
     uint32_t total_tx_drop = s_stats.dropped_tx_frames;
     uint32_t total_rx_drop = s_stats.dropped_rx_frames;
 #if ZREL_ACTIVE_ROLE_SERVER
     s_ota_tx_req.pending = false;
     s_ota_rx_ack.valid = false;
+    s_diag_req_pending = false;
+    s_diag_resp_valid = false;
 #endif
     xSemaphoreGive(s_mutex);
 
@@ -825,6 +863,9 @@ static void disconnect_peer(tunnel_ctx_t *ctx, const char *reason, bool graceful
     }
     if (s_ota_ack_sem) {
         (void)xSemaphoreGive(s_ota_ack_sem);
+    }
+    if (s_diag_resp_sem) {
+        (void)xSemaphoreGive(s_diag_resp_sem);
     }
 #endif
 
@@ -837,6 +878,7 @@ static void disconnect_peer(tunnel_ctx_t *ctx, const char *reason, bool graceful
     ctx->ota_failed_session = false;
     ctx->ota_ack_pending = false;
     ctx->tx_is_ota_final_ack = false;
+    ctx->diag_resp_pending = false;
     if (ctx->ota_reboot_pending) {
         ctx->ota_reboot_pending = false;
         (void)ota_schedule_reboot_ms(800);
@@ -852,6 +894,7 @@ static void disconnect_peer(tunnel_ctx_t *ctx, const char *reason, bool graceful
     ctx->pong_pending = false;
 
     if (old_peer) {
+        diag_record_error("tunnel disc: %s", reason ? reason : "?");
         ESP_LOGW(TAG,
                  "Disconnected from %s:%u (%s); discarded %" PRIu32 " TX, %" PRIu32 " RX queued frames "
                  "(total drops: tx=%" PRIu32 ", rx=%" PRIu32 ")",
@@ -904,6 +947,7 @@ static void on_peer_connected(tunnel_ctx_t *ctx, tunnel_conn_t *conn)
     ctx->ota_ack_pending = false;
     ctx->ota_reboot_pending = false;
     ctx->tx_is_ota_final_ack = false;
+    ctx->diag_resp_pending = false;
 #endif
 
     xSemaphoreTake(s_mutex, portMAX_DELAY);
@@ -918,6 +962,8 @@ static void on_peer_connected(tunnel_ctx_t *ctx, tunnel_conn_t *conn)
 #if ZREL_ACTIVE_ROLE_SERVER
     s_ota_tx_req.pending = false;
     s_ota_rx_ack.valid = false;
+    s_diag_req_pending = false;
+    s_diag_resp_valid = false;
 #endif
     if (ctx->ever_connected) {
         s_stats.reconnects++;
@@ -1144,6 +1190,7 @@ static void prepare_peer_info_packet(tunnel_ctx_t *ctx)
     memset(body, 0, TUNNEL_PEER_INFO_PAYLOAD_LEN);
     body[0] = (uint8_t)ota_get_running_role();
     body[1] = (esp_ota_get_next_update_partition(NULL) != NULL) ? 1U : 0U;
+    body[2] = TUNNEL_PEER_CAP_DIAG;
     if (running && running->label[0] != '\0') {
         size_t n = strnlen(running->label, 16);
         memcpy(&body[4], running->label, n);
@@ -1212,7 +1259,49 @@ static void prepare_ota_ack_packet(tunnel_ctx_t *ctx)
 }
 #endif
 
+#if ZREL_ACTIVE_ROLE_CLIENT
+static void prepare_diag_resp_packet(tunnel_ctx_t *ctx)
+{
+    zrel_diag_snapshot_t snap;
+    diag_collect_local(&snap);
+
+    uint8_t *p = ctx->tx_buf;
+    build_packet_header(p, TUNNEL_MSG_DIAG_RESP, (uint16_t)TUNNEL_DIAG_RESP_PAYLOAD_LEN);
+    size_t n = diag_serialize(&snap, &p[TUNNEL_HDR_SIZE], TUNNEL_DIAG_RESP_PAYLOAD_LEN);
+    if (n != TUNNEL_DIAG_RESP_PAYLOAD_LEN) {
+        ctx->diag_resp_pending = false;
+        return;
+    }
+
+    ctx->tx_len = TUNNEL_HDR_SIZE + TUNNEL_DIAG_RESP_PAYLOAD_LEN;
+    ctx->tx_sent = 0;
+    ctx->tx_stall_start_us = 0;
+    ctx->diag_resp_pending = false;
+}
+#endif
+
 #if ZREL_ACTIVE_ROLE_SERVER
+static bool try_prepare_server_diag_req_packet(tunnel_ctx_t *ctx)
+{
+    bool send_req = false;
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    if (s_diag_req_pending) {
+        s_diag_req_pending = false;
+        send_req = true;
+    }
+    xSemaphoreGive(s_mutex);
+
+    if (!send_req) {
+        return false;
+    }
+
+    build_packet_header(ctx->tx_buf, TUNNEL_MSG_DIAG_REQ, 0U);
+    ctx->tx_len = TUNNEL_HDR_SIZE;
+    ctx->tx_sent = 0;
+    ctx->tx_stall_start_us = 0;
+    return true;
+}
+
 static bool try_prepare_server_ota_packet(tunnel_ctx_t *ctx)
 {
     bool has_req = false;
@@ -1340,7 +1429,17 @@ static void load_next_tx_packet(tunnel_ctx_t *ctx, int64_t now_us)
     }
 
 #if ZREL_ACTIVE_ROLE_SERVER
+    if (try_prepare_server_diag_req_packet(ctx)) {
+        return;
+    }
     if (try_prepare_server_ota_packet(ctx)) {
+        return;
+    }
+#endif
+
+#if ZREL_ACTIVE_ROLE_CLIENT
+    if (ctx->diag_resp_pending) {
+        prepare_diag_resp_packet(ctx);
         return;
     }
 #endif
@@ -1487,6 +1586,7 @@ static bool handle_rx_packet(tunnel_ctx_t *ctx, uint8_t msg_type, const uint8_t 
         tunnel_rx_notify_cb_t cb = NULL;
         void *cb_ctx = NULL;
         bool queued = false;
+        bool qfull = false;
 
         xSemaphoreTake(s_mutex, portMAX_DELAY);
         if (s_connected && s_rx_queue) {
@@ -1498,12 +1598,16 @@ static bool handle_rx_packet(tunnel_ctx_t *ctx, uint8_t msg_type, const uint8_t 
             } else {
                 s_stats.dropped_rx_queue_full++;
                 s_stats.dropped_rx_frames++;
+                qfull = true;
             }
         } else {
             s_stats.dropped_rx_frames++;
         }
         xSemaphoreGive(s_mutex);
 
+        if (qfull) {
+            diag_record_error("tunnel rx q full");
+        }
         if (queued && cb) {
             cb(cb_ctx);
         }
@@ -1520,6 +1624,7 @@ static bool handle_rx_packet(tunnel_ctx_t *ctx, uint8_t msg_type, const uint8_t 
         info.received = true;
         info.role = payload[0];
         info.ota_capable = payload[1] != 0;
+        info.diag_capable = (payload[2] & TUNNEL_PEER_CAP_DIAG) != 0U;
         memcpy(info.partition, &payload[4], 16);
         info.partition[16] = '\0';
         memcpy(info.version, &payload[20], 32);
@@ -1541,6 +1646,15 @@ static bool handle_rx_packet(tunnel_ctx_t *ctx, uint8_t msg_type, const uint8_t 
     }
 
 #if ZREL_ACTIVE_ROLE_CLIENT
+    case TUNNEL_MSG_DIAG_REQ: {
+        if (payload_len != 0U) {
+            ESP_LOGE(TAG, "Invalid DIAG_REQ length: %u", payload_len);
+            return false;
+        }
+        ctx->diag_resp_pending = true;
+        return true;
+    }
+
     case TUNNEL_MSG_OTA_BEGIN: {
         if (payload_len != TUNNEL_OTA_BEGIN_PAYLOAD_LEN) {
             ESP_LOGE(TAG, "Invalid OTA_BEGIN length: %u", payload_len);
@@ -1712,6 +1826,26 @@ static bool handle_rx_packet(tunnel_ctx_t *ctx, uint8_t msg_type, const uint8_t 
 #endif /* ZREL_ACTIVE_ROLE_CLIENT */
 
 #if ZREL_ACTIVE_ROLE_SERVER
+    case TUNNEL_MSG_DIAG_RESP: {
+        if (payload_len != TUNNEL_DIAG_RESP_PAYLOAD_LEN) {
+            ESP_LOGE(TAG, "Invalid DIAG_RESP length: %u", payload_len);
+            return false;
+        }
+        zrel_diag_snapshot_t snap;
+        if (!diag_deserialize(payload, payload_len, &snap)) {
+            ESP_LOGE(TAG, "Malformed DIAG_RESP payload");
+            return false;
+        }
+        xSemaphoreTake(s_mutex, portMAX_DELAY);
+        s_diag_resp = snap;
+        s_diag_resp_valid = true;
+        xSemaphoreGive(s_mutex);
+        if (s_diag_resp_sem) {
+            (void)xSemaphoreGive(s_diag_resp_sem);
+        }
+        return true;
+    }
+
     case TUNNEL_MSG_OTA_ACK: {
         if (payload_len != TUNNEL_OTA_ACK_PAYLOAD_LEN) {
             ESP_LOGE(TAG, "Invalid OTA_ACK length: %u", payload_len);
@@ -2396,9 +2530,9 @@ static void tunnel_task(void *arg)
                 (FD_ISSET(peer_fd_snap, &wfds) || ctx->pong_pending || ctx->hello_pending ||
                  ctx->peer_info_pending ||
 #if ZREL_ACTIVE_ROLE_CLIENT
-                 ctx->ota_ack_pending ||
+                 ctx->ota_ack_pending || ctx->diag_resp_pending ||
 #endif
-                 tunnel_server_has_ota_tx_pending() ||
+                 tunnel_server_has_ota_tx_pending() || tunnel_server_has_diag_req_pending() ||
                  (ctx->tx_len > ctx->tx_sent &&
                   (!conn_write_wants_read(peer_snap) || FD_ISSET(peer_fd_snap, &rfds))))) {
                 flush_tx(ctx, now_us);
@@ -2453,7 +2587,8 @@ esp_err_t tunnel_start(void)
 #if ZREL_ACTIVE_ROLE_SERVER
     s_ota_tx_queued_sem = xSemaphoreCreateBinary();
     s_ota_ack_sem = xSemaphoreCreateBinary();
-    if (!s_ota_tx_queued_sem || !s_ota_ack_sem) {
+    s_diag_resp_sem = xSemaphoreCreateBinary();
+    if (!s_ota_tx_queued_sem || !s_ota_ack_sem || !s_diag_resp_sem) {
         return ESP_ERR_NO_MEM;
     }
 #endif
@@ -2555,6 +2690,7 @@ esp_err_t tunnel_enqueue_tx_frame(const tunnel_zigbee_frame_t *frame)
     }
 
     esp_err_t err = ESP_OK;
+    bool qfull = false;
     xSemaphoreTake(s_mutex, portMAX_DELAY);
     if (!s_connected) {
         s_stats.dropped_tx_disconnected++;
@@ -2564,9 +2700,13 @@ esp_err_t tunnel_enqueue_tx_frame(const tunnel_zigbee_frame_t *frame)
         s_stats.dropped_tx_queue_full++;
         s_stats.dropped_tx_frames++;
         err = ESP_ERR_NO_MEM;
+        qfull = true;
     }
     xSemaphoreGive(s_mutex);
 
+    if (qfull) {
+        diag_record_error("tunnel tx q full");
+    }
     if (err == ESP_OK) {
         wake_tunnel_task();
     }
@@ -2835,6 +2975,52 @@ void tunnel_ota_abort(uint16_t session_id)
                                          NULL, 0, false, false, 0, NULL, NULL);
 }
 
+esp_err_t tunnel_fetch_peer_diag(zrel_diag_snapshot_t *out_diag, uint32_t timeout_ms)
+{
+    if (!out_diag) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!s_mutex || !s_diag_resp_sem) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    uint32_t expected_gen = 0;
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    if (!s_connected) {
+        xSemaphoreGive(s_mutex);
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!s_peer_fw_info.received || !s_peer_fw_info.diag_capable) {
+        xSemaphoreGive(s_mutex);
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    expected_gen = s_conn_gen;
+    s_diag_resp_valid = false;
+    (void)xSemaphoreTake(s_diag_resp_sem, 0);
+    s_diag_req_pending = true;
+    xSemaphoreGive(s_mutex);
+
+    wake_tunnel_task();
+
+    TickType_t ticks = pdMS_TO_TICKS(timeout_ms);
+    if (xSemaphoreTake(s_diag_resp_sem, ticks) != pdTRUE) {
+        xSemaphoreTake(s_mutex, portMAX_DELAY);
+        s_diag_req_pending = false;
+        xSemaphoreGive(s_mutex);
+        return ESP_ERR_TIMEOUT;
+    }
+
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    bool ok = s_connected && (s_conn_gen == expected_gen) && s_diag_resp_valid;
+    if (ok) {
+        *out_diag = s_diag_resp;
+        s_diag_resp_valid = false;
+    }
+    xSemaphoreGive(s_mutex);
+
+    return ok ? ESP_OK : ESP_ERR_INVALID_STATE;
+}
+
 #else /* !ZREL_ACTIVE_ROLE_SERVER */
 
 esp_err_t tunnel_ota_begin(uint32_t total_size, uint8_t target_role,
@@ -2876,6 +3062,13 @@ esp_err_t tunnel_ota_end(uint16_t session_id, uint32_t total_size,
 void tunnel_ota_abort(uint16_t session_id)
 {
     (void)session_id;
+}
+
+esp_err_t tunnel_fetch_peer_diag(zrel_diag_snapshot_t *out_diag, uint32_t timeout_ms)
+{
+    (void)out_diag;
+    (void)timeout_ms;
+    return ESP_ERR_NOT_SUPPORTED;
 }
 
 #endif /* ZREL_ACTIVE_ROLE_SERVER */
@@ -2993,6 +3186,13 @@ esp_err_t tunnel_ota_end(uint16_t session_id, uint32_t total_size,
 void tunnel_ota_abort(uint16_t session_id)
 {
     (void)session_id;
+}
+
+esp_err_t tunnel_fetch_peer_diag(zrel_diag_snapshot_t *out_diag, uint32_t timeout_ms)
+{
+    (void)out_diag;
+    (void)timeout_ms;
+    return ESP_ERR_NOT_SUPPORTED;
 }
 
 #endif /* !ZREL_ACTIVE_ROLE_DISABLED */

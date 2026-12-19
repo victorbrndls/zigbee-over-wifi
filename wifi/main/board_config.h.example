@@ -44,7 +44,7 @@
 #define ZREL_ZB_RCP_UART_BAUD_RATE       460800
 #define ZREL_ZB_CHANNEL_MASK             0x07FFF800
 #define ZREL_ZB_MAX_CHILDREN             10
-#define ZREL_RADIO_HOOK_TRACE            true
+#define ZREL_RADIO_HOOK_TRACE            false
 
 /* Tunnel transport & keepalive */
 #define ZREL_TUNNEL_TLS_PSK              true

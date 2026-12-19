@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory = $true, Position = 0)]
-    [ValidateSet('status', 'local', 'remote', 'both')]
+    [ValidateSet('status', 'diag', 'local', 'remote', 'both')]
     [string]$Action,
 
     [Alias('Ip', 'Address')]
@@ -99,24 +99,26 @@ function Assert-ZrelBinary {
     Write-Host ("==> Verified {0} binary: {1} ({2} bytes, role={3})" -f $roleLabel, $BinPath, $bytes.Length, $roleByte) -ForegroundColor Green
 }
 
-function Invoke-OtaGetStatus {
+function Invoke-HttpGetJson {
     param(
         [Parameter(Mandatory = $true)]
-        [string]$BaseUrl
+        [string]$BaseUrl,
+
+        [string]$Endpoint = '/ota/status'
     )
 
     $tmp = [System.IO.Path]::GetTempFileName()
     try {
-        $httpCode = & curl.exe -sS --connect-timeout 5 --max-time 10 -o $tmp -w "%{http_code}" "$BaseUrl/ota/status"
+        $httpCode = & curl.exe -sS --connect-timeout 5 --max-time 10 -o $tmp -w "%{http_code}" "$BaseUrl$Endpoint"
         $rc = $LASTEXITCODE
         $httpCodeStr = if ($null -ne $httpCode) { ("$httpCode").Trim() } else { '' }
         $body = if (Test-Path -LiteralPath $tmp) { Get-Content -LiteralPath $tmp -Raw } else { '' }
 
         if ($rc -ne 0) {
-            throw "curl.exe failed with exit code $rc while querying $BaseUrl/ota/status"
+            throw "curl.exe failed with exit code $rc while querying $BaseUrl$Endpoint"
         }
         if ($httpCodeStr -ne '200') {
-            throw "GET $BaseUrl/ota/status returned HTTP ${httpCodeStr}: $body"
+            throw "GET $BaseUrl$Endpoint returned HTTP ${httpCodeStr}: $body"
         }
 
         $parsed = $body | ConvertFrom-Json
@@ -127,6 +129,15 @@ function Invoke-OtaGetStatus {
     } finally {
         Remove-Item -LiteralPath $tmp -ErrorAction SilentlyContinue
     }
+}
+
+function Invoke-OtaGetStatus {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$BaseUrl
+    )
+
+    return Invoke-HttpGetJson -BaseUrl $BaseUrl -Endpoint '/ota/status'
 }
 
 function Invoke-OtaUpload {
@@ -171,6 +182,11 @@ switch ($Action) {
     'status' {
         $st = Invoke-OtaGetStatus -BaseUrl $baseUrl
         $st.Json | ConvertTo-Json -Depth 5
+    }
+
+    'diag' {
+        $diag = Invoke-HttpGetJson -BaseUrl $baseUrl -Endpoint '/diag'
+        $diag.Json | ConvertTo-Json -Depth 6
     }
 
     'remote' {

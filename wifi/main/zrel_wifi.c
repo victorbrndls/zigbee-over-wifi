@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "diag.h"
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
@@ -165,6 +166,8 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         const wifi_event_sta_disconnected_t *event = data;
         s_scan_before_connect = (event->reason == WIFI_REASON_NO_AP_FOUND);
+        diag_record_wifi_disconnect(event->reason);
+        diag_record_error("wifi disc %s (%u)", wifi_reason_to_str(event->reason), event->reason);
         status_led_set_state(STATUS_LED_ERROR);
         tunnel_set_network_up(false);
         uint32_t delay_sec = schedule_reconnect();

@@ -9,6 +9,7 @@
 #include <sys/select.h>
 #include <unistd.h>
 
+#include "diag.h"
 #include "esp_err.h"
 #include "esp_ieee802154_types.h"
 #include "esp_log.h"
@@ -263,6 +264,7 @@ static bool parse_mac_header(const uint8_t *frame, mac_hdr_info_t *info)
     return true;
 }
 
+#if ZREL_RADIO_HOOK_TRACE
 static const char *mac_type_str(uint8_t type)
 {
     switch (type) {
@@ -375,6 +377,7 @@ static void format_mac_summary(const uint8_t *frame, char *out, size_t out_len)
                  mac_type_str(hdr.frame_type), hdr.seq, hdr.ack_req ? 1U : 0U, dst, src);
     }
 }
+#endif /* ZREL_RADIO_HOOK_TRACE */
 
 static bool is_dup_broadcast_and_record(const mac_hdr_info_t *hdr, uint8_t psdu_len, int64_t now_us)
 {
@@ -536,6 +539,11 @@ static void check_tx_in_flight_timeout(int64_t now_us, bool restore_deferred_rx)
         return;
     }
 
+    portENTER_CRITICAL(&s_state_lock);
+    s_state.tx_timeouts++;
+    portEXIT_CRITICAL(&s_state_lock);
+
+    diag_record_error("radio tx timeout ch=%u", tx_ch);
     ESP_LOGW(TAG, "TX in-flight safety timeout after %" PRId64 " ms (ch=%u); force-clearing",
              elapsed_ms, tx_ch);
 
@@ -589,6 +597,14 @@ static void hook_transmit_failed(esp_ieee802154_tx_error_t error)
 {
     portENTER_CRITICAL(&s_state_lock);
     s_state.tx_fail_count++;
+    s_state.last_tx_err = (uint8_t)error;
+    if (error == ESP_IEEE802154_TX_ERR_CCA_BUSY) {
+        s_state.tx_fail_cca_busy++;
+    } else if (error == ESP_IEEE802154_TX_ERR_NO_ACK) {
+        s_state.tx_fail_no_ack++;
+    } else {
+        s_state.tx_fail_other++;
+    }
     portEXIT_CRITICAL(&s_state_lock);
 
 #if ZREL_RADIO_HOOK_TRACE
@@ -837,6 +853,10 @@ esp_err_t __wrap_esp_radio_spinel_transmit(uint8_t *frame, uint8_t channel, bool
             busy = s_vtx_pending;
             portEXIT_CRITICAL(&s_state_lock);
             if (busy) {
+                portENTER_CRITICAL(&s_state_lock);
+                s_state.tx_submit_fail++;
+                portEXIT_CRITICAL(&s_state_lock);
+                diag_record_error("radio vtx busy");
                 ESP_LOGW(TAG, "Virtual TX already pending; rejecting concurrent peer TX");
                 return ESP_FAIL;
             }
@@ -847,7 +867,9 @@ esp_err_t __wrap_esp_radio_spinel_transmit(uint8_t *frame, uint8_t channel, bool
 
             portENTER_CRITICAL(&s_state_lock);
             if (s_vtx_pending) {
+                s_state.tx_submit_fail++;
                 portEXIT_CRITICAL(&s_state_lock);
+                diag_record_error("radio vtx busy");
                 ESP_LOGW(TAG, "Virtual TX raced while enqueueing");
                 return ESP_FAIL;
             }
@@ -925,7 +947,9 @@ esp_err_t __wrap_esp_radio_spinel_transmit(uint8_t *frame, uint8_t channel, bool
             s_tx_in_flight = false;
             s_tx_start_us = 0;
             s_deferred_rx = false;
+            s_state.tx_submit_fail++;
             portEXIT_CRITICAL(&s_state_lock);
+            diag_record_error("radio tx submit %s", esp_err_to_name(err));
             ESP_LOGW(TAG, "TX submit failed (ch=%u): %s", channel, esp_err_to_name(err));
         }
         return err;

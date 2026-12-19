@@ -1,6 +1,6 @@
-# zrel-esp
+# zigbee-over-wifi (`zrel-esp`)
 
-Extend an existing Zigbee mesh (such as Zigbee2MQTT / Home Assistant) across a LAN or WAN—including over a bare cellular phone hotspot—using two **ESP32-S3 + ESP32-C6** hardware pairs linked by an encrypted **TLS-PSK** TCP tunnel.
+Extend an existing Zigbee mesh (such as Zigbee2MQTT / Home Assistant) across a LAN or WAN—including over a bare cellular phone hotspot—using two **ESP32-S3 + ESP32-C6** hardware pairs linked by an encrypted **TLS-PSK** TCP tunnel (**ZREL** — *Zigbee Radio Extension Link*).
 
 - **Keep existing pairings & entities:** Move already-paired Zigbee devices to a remote site while keeping your coordinator (e.g., Sonoff USB dongle + Zigbee2MQTT) at the main site—no re-pairing or recreating Home Assistant entities required.
 - **Standard Zigbee Routers:** Both ESP32-S3 nodes join the coordinator's PAN as standard Zigbee Routers (`ZREL` / `ESP32-S3-Router`).
@@ -31,13 +31,13 @@ flowchart LR
 
 - Wraps `esp_radio_spinel_set_callbacks`, `esp_radio_spinel_set_panid`, `esp_radio_spinel_set_short_address`, `esp_radio_spinel_set_extended_address`, `esp_radio_spinel_receive`, `esp_radio_spinel_transmit`, `esp_radio_spinel_radio_update`, and `esp_radio_spinel_radio_process` at link time (`wifi/main/CMakeLists.txt`).
 - **Unicast forwarding:** Intercepts frames addressed to the remote peer's Zigbee short or extended address and sends them over the tunnel, synthesizing a local MAC ACK when the tunnel is up (or `NO_ACK` when down).
-- **Broadcast mirroring & loop prevention:** Mirrors outgoing broadcasts across the tunnel and suppresses reflected or duplicate broadcasts using a 64-entry ring buffer with a `500 ms` deduplication window.
+- **Broadcast mirroring & loop prevention:** Mirrors outgoing broadcasts across the tunnel and suppresses reflected or duplicate broadcasts using a 64-entry ring buffer with a `2000 ms` deduplication window.
 - **Non-blocking RX injection:** Wakes the Zigbee task's `select()` mainloop via `eventfd` when tunneled frames arrive and delivers them through the registered `receive_done` callback.
 - **ESP-IDF v5.5.1 `RadioSpinel::Receive()` race workaround:** Defers `esp_radio_spinel_receive()` calls while an RF transmission is in flight until `transmit_done` or `transmit_failed` fires, preventing cleared `mTxRadioTid` state during commissioning/TCLK exchange.
 
 ### Encrypted Tunnel (`wifi/main/tunnel.c`)
 
-- **Binary framing:** Length-checked packets (`"ZR"` magic, protocol version `1`) carrying `HELLO` (PAN ID, channel, short address, IEEE extended address), `PING`/`PONG` keepalives, and `ZIGBEE_FRAME` PSDUs.
+- **Binary framing:** Length-checked packets (`"ZR"` magic, protocol version `1`) carrying `HELLO` (PAN ID, channel, short address, IEEE extended address), `PEER_INFO` (firmware role, version, partition, capabilities), `PING`/`PONG` keepalives, `ZIGBEE_FRAME` PSDUs, `DIAG_REQ`/`DIAG_RESP` health snapshots, and `OTA_*` relay frames.
 - **TLS 1.2 PSK:** Uses mbedTLS with `MBEDTLS_TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256` (fallback `MBEDTLS_TLS_PSK_WITH_AES_128_GCM_SHA256`) for mutual authentication and transport encryption.
 - **Authenticate-before-replace:** Incoming sockets must complete the TLS-PSK handshake within `ZREL_TUNNEL_HANDSHAKE_TIMEOUT_MS` (default `5000 ms`) before promoting or replacing an active peer connection, so unauthenticated port scans cannot disrupt a live session.
 - **Bounded queues & stale-frame discard:** TX and RX queues are bounded (`ZREL_TUNNEL_QUEUE_DEPTH`, default `16`) and flushed on disconnect. The client re-resolves `ZREL_CLIENT_SERVER_HOST` on every reconnect to stay resilient to DDNS IP updates.
@@ -66,7 +66,7 @@ Keep USB cables/power separate from the UART1 wires so each board retains its `U
 ## Repository Structure
 
 ```text
-zrel-esp/
+zigbee-over-wifi/
 ├── wifi/                        # ESP32-S3 firmware (Zigbee Router + Spinel hook + TLS-PSK tunnel + OTA)
 │   ├── .vscode/
 │   │   └── tasks.json           # VS Code tasks for Server/Client USB flash & OTA push
@@ -76,7 +76,8 @@ zrel-esp/
 │   │   ├── radio_hook.c         # -Wl,--wrap Spinel tap, virtual unicast/broadcast forwarding
 │   │   ├── tunnel.c             # TLS-PSK TCP server/client, framing, keepalives, OTA relay
 │   │   ├── ota.c                # A/B OTA flash writer & embedded role descriptor validation
-│   │   ├── ota_http.c           # Site A LAN HTTP OTA server (/ota/status, /ota/local, /ota/remote)
+│   │   ├── ota_http.c           # Site A LAN HTTP server (/diag, /ota/status, /ota/local, /ota/remote)
+│   │   ├── diag.c               # Local/remote health counters & recent error ring buffer
 │   │   ├── status_led.c         # RMT WS2812B status LED driver
 │   │   ├── zrel_config.h        # Active-board config resolver & compile-time checks
 │   │   ├── board_config.h.example
@@ -87,14 +88,15 @@ zrel-esp/
 │   │   └── ota.ps1              # Build, validate, and push OTA updates to Site B / Site A
 │   ├── partitions.csv           # otadata + ota_0 (3M) + ota_1 (3M) + pinned zb_storage/zb_fct
 │   └── sdkconfig.defaults
-└── zigbee/                      # ESP32-C6 firmware (OpenThread 802.15.4 UART Spinel RCP)
-    ├── main/
-    │   ├── zrel_zigbee_rcp.c    # RCP initialization & mainloop
-    │   ├── zrel_zigbee_rcp.h
-    │   ├── rcp_status.c         # Non-blocking otPlatRadio wrap status monitor
-    │   ├── status_led.c         # RMT WS2812B status LED driver
-    │   └── Kconfig.projbuild
-    └── sdkconfig.defaults
+├── zigbee/                      # ESP32-C6 firmware (OpenThread 802.15.4 UART Spinel RCP)
+│   ├── main/
+│   │   ├── zrel_zigbee_rcp.c    # RCP initialization & mainloop
+│   │   ├── zrel_zigbee_rcp.h
+│   │   ├── rcp_status.c         # Non-blocking otPlatRadio wrap status monitor
+│   │   ├── status_led.c         # RMT WS2812B status LED driver
+│   │   └── Kconfig.projbuild
+│   └── sdkconfig.defaults
+└── LICENSE
 ```
 
 ---
@@ -180,11 +182,12 @@ Both S3s use two `3 MB` OTA slots (`ota_0` / `ota_1` in [`wifi/partitions.csv`](
 
 Every `zrel_wifi.bin` embeds its compiled role (`server` vs. `client`), so `/ota/local` and `/ota/remote` reject mismatched binaries before erasing flash.
 
-You can trigger OTA directly from VS Code (`Tasks: Run Task` → **Wi-Fi OTA: Status / Client / Server / Both**) or via [`wifi/tools/ota.ps1`](wifi/tools/ota.ps1) (set `ZREL_SERVER_OTA_HOST` in `wifi/main/board_config.h` to skip the LAN IP prompt):
+You can trigger OTA or inspect diagnostics directly from VS Code (`Tasks: Run Task` → **Wi-Fi OTA: Status / Client / Server / Both**, **Wi-Fi: Diagnostics (Site A & Site B)**) or via [`wifi/tools/ota.ps1`](wifi/tools/ota.ps1) (set `ZREL_SERVER_OTA_HOST` in `wifi/main/board_config.h` to skip the LAN IP prompt):
 
 ```powershell
-# Check status, push Site B (remote), push Site A (local), or update both in sequence:
+# Check status, query diagnostics, push Site B (remote), push Site A (local), or update both in sequence:
 .\wifi\tools\ota.ps1 status
+.\wifi\tools\ota.ps1 diag
 .\wifi\tools\ota.ps1 remote
 .\wifi\tools\ota.ps1 local
 .\wifi\tools\ota.ps1 both
@@ -193,8 +196,9 @@ You can trigger OTA directly from VS Code (`Tasks: Run Task` → **Wi-Fi OTA: St
 Or with raw `curl`:
 
 ```bash
-# 1. Check current slots, firmware versions, and Site B tunnel/FW status:
+# 1. Check current slots, firmware versions, and Site B tunnel/FW status (or query live diagnostics):
 curl http://<site-a-lan-ip>:8080/ota/status
+curl http://<site-a-lan-ip>:8080/diag
 
 # 2. Update Site B (remote) first through the TLS-PSK tunnel:
 curl -X POST --data-binary @wifi/build-client/zrel_wifi.bin http://<site-a-lan-ip>:8080/ota/remote
@@ -228,7 +232,7 @@ The onboard WS2812B LED reflects Wi-Fi state:
 | --- | --- |
 | Blinking blue | Connecting / scanning for Wi-Fi |
 | Steady green | Connected to Wi-Fi (IPv4 acquired) |
-| Steady red | Disconnected or IP lost (retrying every `ZREL_WIFI_RETRY_INTERVAL_SEC`, default `12 s`) |
+| Steady red | Disconnected or IP lost (exponential backoff `2 s → 4 s → 8 s`, capped at `ZREL_WIFI_RETRY_INTERVAL_SEC`, default `12 s`) |
 | Off | Idle / uninitialized |
 
 ### ESP32-C6 (`zigbee/main/status_led.c` & `zigbee/main/rcp_status.c`)
@@ -254,22 +258,23 @@ The onboard WS2812B LED reflects 802.15.4 RCP and Spinel host state:
 | `ZREL_TUNNEL_ENABLED` | `true` | Set `false` to build a standalone Zigbee router without the TCP tunnel. |
 | `ZREL_SERVER_STATUS_LED_GPIO` | `48` | Site A onboard WS2812/SK6812 RGB LED GPIO (`48` or `38`). |
 | `ZREL_SERVER_TUNNEL_PORT` | `54321` | Site A TCP tunnel listen port. |
-| `ZREL_SERVER_OTA_HTTP_ENABLED` | `true` | Enable Site A LAN HTTP OTA server (`GET /ota/status`, `POST /ota/local`, `POST /ota/remote`). |
+| `ZREL_SERVER_OTA_HTTP_ENABLED` | `true` | Enable Site A LAN HTTP server (`GET /diag`, `GET /ota/status`, `POST /ota/local`, `POST /ota/remote`). |
 | `ZREL_SERVER_OTA_HTTP_PORT` | `8080` | LAN HTTP OTA server port on Site A (do not port-forward on WAN). |
+| `ZREL_SERVER_OTA_HOST` | `""` | Site A LAN IP read by `wifi/tools/ota.ps1` (script helper, not compiled into firmware; prompts when empty). |
 | `ZREL_CLIENT_STATUS_LED_GPIO` | `48` | Site B onboard WS2812/SK6812 RGB LED GPIO (`48` or `38`). |
 | `ZREL_CLIENT_SERVER_HOST` | `"your-ddns-or-wan-ip"` | Site A IPv4 address or DDNS hostname (Client role). |
 | `ZREL_CLIENT_TUNNEL_PORT` | `54321` | Site B target TCP port (router forwarded WAN port or LAN port). |
 | `ZREL_CLIENT_RECONNECT_MS` | `1000` | Client initial reconnect backoff (exponential with jitter). |
 | `ZREL_CLIENT_RECONNECT_MAX_MS` | `15000` | Client maximum reconnect backoff cap. |
-| `ZREL_WIFI_RETRY_INTERVAL_SEC` | `12` | Delay between Wi-Fi reconnect attempts. |
+| `ZREL_WIFI_RETRY_INTERVAL_SEC` | `12` | Maximum Wi-Fi reconnect backoff cap in seconds (`2 s → 4 s → 8 s → cap`). |
 | `ZREL_ZB_RCP_UART_PORT` | `1` | Spinel UART peripheral (`UART1`, keeping `UART0` for USB console). |
 | `ZREL_ZB_RCP_UART_RX_PIN` / `TX_PIN` | `18` / `17` | S3 GPIOs wired to C6 TX (`GPIO5`) and RX (`GPIO4`). |
 | `ZREL_ZB_RCP_UART_BAUD_RATE` | `460800` | Spinel UART baud rate (must match `zigbee/`). |
 | `ZREL_ZB_CHANNEL_MASK` | `0x07FFF800` | Primary 2.4 GHz channel mask (all channels 11–26 by default). |
 | `ZREL_ZB_MAX_CHILDREN` | `10` | Maximum Zigbee child/end-device entries per router. |
-| `ZREL_RADIO_HOOK_TRACE` | `true` | Log parsed 802.15.4 headers and hook TX/RX events. |
+| `ZREL_RADIO_HOOK_TRACE` | `false` | Log parsed 802.15.4 headers and hook TX/RX events. |
 | `ZREL_TUNNEL_TLS_PSK` | `true` | Enable TLS 1.2 PSK encryption and mutual authentication. |
-| `ZREL_TUNNEL_HANDSHAKE_TIMEOUT_MS` | `3000` | Timeout before dropping unauthenticated/stalled incoming sockets. |
+| `ZREL_TUNNEL_HANDSHAKE_TIMEOUT_MS` | `5000` | Timeout before dropping unauthenticated/stalled incoming sockets. |
 | `ZREL_TUNNEL_KEEPALIVE_MS` | `5000` | Application-level `PING` keepalive interval. |
 | `ZREL_TUNNEL_TIMEOUT_MS` | `15000` | Peer inactivity timeout before closing the tunnel socket. |
 | `ZREL_TUNNEL_QUEUE_DEPTH` | `16` | Bounded TX/RX Zigbee frame queue depth (flushed on disconnect). |
@@ -302,3 +307,9 @@ The onboard WS2812B LED reflects 802.15.4 RCP and Spinel host state:
 - [Spinel Raw Radio Interface](https://software-dl.ti.com/simplelink/esd/simplelink_cc13xx_cc26xx_sdk/6.20.00.29/exports/docs/thread/doxygen/openthread/html/spinel_8h.html)
 - [Silicon Labs Zigbee Fundamentals and MAC Acknowledgments](https://docs.silabs.com/zigbee/latest/zigbee-fundamentals/01-overview)
 - [SMLIGHT ZREL Topology](https://smlight.tech/products/zrel)
+
+---
+
+## License
+
+Released under the [MIT License](LICENSE).
